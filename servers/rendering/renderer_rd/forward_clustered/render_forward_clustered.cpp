@@ -1562,6 +1562,14 @@ void RenderForwardClustered::_process_ssao(Ref<RenderSceneBuffersRD> p_render_bu
 
 	ss_effects->ssao_allocate_buffers(p_render_buffers, rb_data->ss_effects_data.ssao, settings);
 
+	// hyper-tps (hyper-games #239): an external producer (the CORTAO compositor effect,
+	// EFFECT_CALLBACK_TYPE_PRE_OPAQUE, which runs before this) writes RB_SCOPE_SSAO /
+	// RB_FINAL itself. Keep the buffer (allocated above, cached across frames) and the
+	// scene shader's use of it; do not overwrite it.
+	if (GLOBAL_GET_CACHED(bool, "rendering/environment/ssao/external")) {
+		return;
+	}
+
 	for (uint32_t v = 0; v < p_render_buffers->get_view_count(); v++) {
 		ss_effects->generate_ssao(p_render_buffers, rb_data->ss_effects_data.ssao, v, p_normal_buffers[v], p_projections[v], settings);
 	}
