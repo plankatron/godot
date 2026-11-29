@@ -1996,6 +1996,9 @@ private:
 	SafeNumeric<uint64_t> tlas_memory;
 	SafeNumeric<uint64_t> &_acceleration_structure_memory(RDD::AccelerationStructureType p_type) { return p_type == RDD::ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL ? tlas_memory : blas_memory; }
 
+	// #250: external timeline signals for the next frame submit.
+	LocalVector<Pair<uint64_t, uint64_t>> pending_external_timeline_signals;
+
 protected:
 	void execute_chained_cmds(bool p_present_swap_chain,
 			RenderingDeviceDriver::FenceID p_draw_fence,
@@ -2088,6 +2091,7 @@ public:
 	bool is_composite_alpha_supported() const;
 
 	uint64_t get_driver_resource(DriverResource p_resource, RID p_rid = RID(), uint64_t p_index = 0);
+	bool frame_signal_external_semaphore(uint64_t p_native_semaphore, uint64_t p_value);
 
 	String get_driver_and_device_memory_report() const;
 

@@ -8854,6 +8854,13 @@ void RenderingDevice::execute_chained_cmds(bool p_present_swap_chain, RenderingD
 			signal_semaphore = p_dst_draw_semaphore_to_signal;
 			signal_fence = p_draw_fence;
 
+			// #250: external timeline semaphores signal when this frame's work (all of it, in
+			// submission order) has finished on the GPU.
+			for (const Pair<uint64_t, uint64_t> &sig : pending_external_timeline_signals) {
+				driver->command_queue_signal_external_timeline(main_queue, sig.first, sig.second);
+			}
+			pending_external_timeline_signals.clear();
+
 			if (p_present_swap_chain) {
 				// Just present the swap chains as part of the last command execution.
 				swap_chains = frames[frame].swap_chains_to_present;
@@ -9439,6 +9446,18 @@ void RenderingDevice::capture_timestamp(const String &p_name) {
 	frames[frame].timestamp_count++;
 }
 
+// hyper-games #250: signal an imported timeline semaphore (a native VkSemaphore created or imported
+// on THIS device, e.g. from get_driver_resource(DRIVER_RESOURCE_LOGICAL_DEVICE)) to p_value once
+// everything recorded so far this frame has executed. A frame-capture extension records its copy,
+// calls this, and the encoder's device waits on the value: no CPU readback, no stall.
+bool RenderingDevice::frame_signal_external_semaphore(uint64_t p_native_semaphore, uint64_t p_value) {
+	_THREAD_SAFE_METHOD_
+	ERR_FAIL_COND_V(p_native_semaphore == 0, false);
+	ERR_FAIL_COND_V_MSG(!driver->external_timeline_semaphore_supported(), false, "This rendering driver cannot signal external timeline semaphores.");
+	pending_external_timeline_signals.push_back(Pair<uint64_t, uint64_t>(p_native_semaphore, p_value));
+	return true;
+}
+
 uint64_t RenderingDevice::get_driver_resource(DriverResource p_resource, RID p_rid, uint64_t p_index) {
 	ERR_RENDER_THREAD_GUARD_V(0);
 
@@ -9963,6 +9982,7 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_memory_usage", "type"), &RenderingDevice::get_memory_usage);
 
 	ClassDB::bind_method(D_METHOD("get_driver_resource", "resource", "rid", "index"), &RenderingDevice::get_driver_resource);
+	ClassDB::bind_method(D_METHOD("frame_signal_external_semaphore", "native_semaphore", "value"), &RenderingDevice::frame_signal_external_semaphore);
 
 	ClassDB::bind_method(D_METHOD("get_perf_report"), &RenderingDevice::get_perf_report);
 

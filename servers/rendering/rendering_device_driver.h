@@ -440,6 +440,11 @@ public:
 	virtual CommandQueueID command_queue_create(CommandQueueFamilyID p_cmd_queue_family, bool p_identify_as_main_queue = false) = 0;
 	virtual Error command_queue_execute_and_present(CommandQueueID p_cmd_queue, VectorView<SemaphoreID> p_wait_semaphores, VectorView<CommandBufferID> p_cmd_buffers, VectorView<SemaphoreID> p_cmd_semaphores, FenceID p_cmd_fence, VectorView<SwapChainID> p_swap_chains) = 0;
 	virtual void command_queue_free(CommandQueueID p_cmd_queue) = 0;
+	// hyper-games #250: queue a signal of an EXTERNAL (imported) timeline semaphore to p_value, attached
+	// to the next submit on this queue that carries command buffers. p_native_semaphore is a native
+	// handle on THIS device (VkSemaphore). Returns false when the driver cannot (no timeline semaphores).
+	virtual bool command_queue_signal_external_timeline(CommandQueueID p_cmd_queue, uint64_t p_native_semaphore, uint64_t p_value) { return false; }
+	virtual bool external_timeline_semaphore_supported() const { return false; }
 
 	// ----- POOL -----
 

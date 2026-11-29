@@ -655,6 +655,17 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	}
 	_register_requested_device_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, false);
 	_register_requested_device_extension(VK_KHR_SPIRV_1_4_EXTENSION_NAME, false);
+	// hyper-games #250: share frame images + a timeline semaphore with a video encoder's device.
+	_register_requested_device_extension(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, false);
+#ifdef _WIN32
+	_register_requested_device_extension(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, false);
+	_register_requested_device_extension(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME, false);
+#else
+	// VK_KHR_external_memory_fd is already requested below (stock Godot, every platform).
+	_register_requested_device_extension(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME, false);
+#endif
 
 	// We don't actually use this extension, but some runtime components on some platforms
 	// can and will fill the validation layers with useless info otherwise if not enabled.
@@ -1161,6 +1172,8 @@ Error RenderingDeviceDriverVulkan::_check_device_capabilities() {
 			if (enabled_device_extension_names.has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
 				buffer_device_address_support = device_features_vk_1_2.bufferDeviceAddress;
 			}
+			// #250: timeline semaphores are core in 1.2; only enabled through the 1.2 feature struct.
+			timeline_semaphore_support = device_features_vk_1_2.timelineSemaphore;
 			if (enabled_device_extension_names.has(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME)) {
 				vulkan_memory_model_support = device_features_vk_1_2.vulkanMemoryModel;
 				vulkan_memory_model_device_scope_support = device_features_vk_1_2.vulkanMemoryModelDeviceScope;
@@ -1707,6 +1720,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		vulkan_1_2_features.vulkanMemoryModelDeviceScope = vulkan_memory_model_device_scope_support;
 		vulkan_1_2_features.shaderFloat16 = shader_capabilities.shader_float16_is_supported;
 		vulkan_1_2_features.shaderInt8 = shader_capabilities.shader_int8_is_supported;
+		vulkan_1_2_features.timelineSemaphore = timeline_semaphore_support; // #250
 		// Descriptor indexing features for bindless textures.
 		vulkan_1_2_features.shaderSampledImageArrayNonUniformIndexing = descriptor_indexing_capabilities.shader_sampled_image_array_non_uniform_indexing;
 		vulkan_1_2_features.descriptorBindingPartiallyBound = descriptor_indexing_capabilities.descriptor_binding_partially_bound;
@@ -3662,7 +3676,30 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			signal_semaphores.push_back(semaphore);
 		}
 
+		// #250: external timeline signals ride on this submit. Every binary semaphore gets value 0
+		// (ignored for binary ones), so pSignalSemaphoreValues lines up with pSignalSemaphores.
+		thread_local LocalVector<uint64_t> signal_values;
+		VkTimelineSemaphoreSubmitInfo timeline_info = {};
+		const bool has_external_timeline = !command_queue->pending_external_timeline_semaphores.is_empty();
+		if (has_external_timeline) {
+			signal_values.clear();
+			signal_values.resize(signal_semaphores.size());
+			for (uint32_t i = 0; i < signal_values.size(); i++) {
+				signal_values[i] = 0;
+			}
+			for (uint32_t i = 0; i < command_queue->pending_external_timeline_semaphores.size(); i++) {
+				signal_semaphores.push_back(command_queue->pending_external_timeline_semaphores[i]);
+				signal_values.push_back(command_queue->pending_external_timeline_values[i]);
+			}
+			command_queue->pending_external_timeline_semaphores.clear();
+			command_queue->pending_external_timeline_values.clear();
+			timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+			timeline_info.signalSemaphoreValueCount = signal_values.size();
+			timeline_info.pSignalSemaphoreValues = signal_values.ptr();
+		}
+
 		VkSubmitInfo submit_info = {};
+		submit_info.pNext = has_external_timeline ? &timeline_info : nullptr;
 		submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 		submit_info.waitSemaphoreCount = wait_semaphores.size();
 		submit_info.pWaitSemaphores = wait_semaphores.ptr();
@@ -3783,6 +3820,16 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 	}
 
 	return OK;
+}
+
+bool RenderingDeviceDriverVulkan::command_queue_signal_external_timeline(CommandQueueID p_cmd_queue, uint64_t p_native_semaphore, uint64_t p_value) {
+	ERR_FAIL_COND_V(p_cmd_queue.id == 0, false);
+	ERR_FAIL_COND_V_MSG(!timeline_semaphore_support, false, "Timeline semaphores are not enabled on this device.");
+	ERR_FAIL_COND_V(p_native_semaphore == 0, false);
+	CommandQueue *command_queue = (CommandQueue *)(p_cmd_queue.id);
+	command_queue->pending_external_timeline_semaphores.push_back((VkSemaphore)p_native_semaphore);
+	command_queue->pending_external_timeline_values.push_back(p_value);
+	return true;
 }
 
 void RenderingDeviceDriverVulkan::command_queue_free(CommandQueueID p_cmd_queue) {

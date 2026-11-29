@@ -516,6 +516,14 @@
 				Returns [code]true[/code] if the framebuffer specified by the [param framebuffer] RID is valid, [code]false[/code] otherwise.
 			</description>
 		</method>
+		<method name="frame_signal_external_semaphore">
+			<return type="bool" />
+			<param index="0" name="native_semaphore" type="int" />
+			<param index="1" name="value" type="int" />
+			<description>
+				Signals an external timeline semaphore to [param value] once everything recorded so far in this frame has executed on the GPU. [param native_semaphore] is a native semaphore handle created or imported on this device (for Vulkan, a [code]VkSemaphore[/code] of type timeline, typically imported from another device with [code]VK_KHR_external_semaphore_fd[/code]). The signal is attached to the frame's final submission, so it fires when the frame finishes. Returns [code]false[/code] if the driver has no timeline semaphore support. Used to hand frames to a video encoder on another device without a CPU readback.
+			</description>
+		</method>
 		<method name="free_rid">
 			<return type="void" />
 			<param index="0" name="rid" type="RID" />
