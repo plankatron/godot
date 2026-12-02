@@ -2582,6 +2582,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 			RD::get_singleton()->draw_command_end_label();
 		}
+
+		// hyper-games #259 S2: MIN depth pyramid from this frame's pre-pass depth (camera views only).
+		if (hzb != nullptr && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/hzb")) {
+			RENDER_TIMESTAMP("GPU Culling HZB");
+			hzb->build(rb, use_msaa ? rb->get_depth_msaa(0) : rb->get_depth_texture(0), rb->get_internal_size(), use_msaa ? texture_multisamples[msaa] : 1);
+		}
 	}
 
 	{
@@ -2968,6 +2974,16 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 	RendererSceneRenderRD::_render_buffers_debug_draw(p_render_data);
 
 	RID render_target = rb->get_render_target();
+
+	// hyper-games #259 S2: rendering/gpu_culling/hzb_debug_mip >= 0 shows that pyramid mip over the frame.
+	const int hzb_debug_mip = GLOBAL_GET_CACHED(int, "rendering/gpu_culling/hzb_debug_mip");
+	if (hzb != nullptr && hzb_debug_mip >= 0 && rb->has_texture(RB_SCOPE_GPU_CULLING, RB_HZB)) {
+		RID debug = hzb->debug_texture(rb, hzb_debug_mip, p_render_data->scene_data->z_near, p_render_data->scene_data->z_far);
+		if (debug.is_valid()) {
+			Size2i rtsize = texture_storage->render_target_get_size(render_target);
+			copy_effects->copy_to_fb_rect(debug, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2(Vector2(), rtsize), false, false);
+		}
+	}
 
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SSAO && rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
 		RID final = rb->get_texture_slice(RB_SCOPE_SSAO, RB_FINAL, 0, 0);
@@ -5542,6 +5558,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	singleton = this;
 	// hyper-games #259 S1: draw eligible OPAQUE elements through indexed-indirect args (same image).
 	GLOBAL_DEF("rendering/gpu_culling/indirect_draws", false);
+	// hyper-games #259 S2: build a MIN depth pyramid after the depth pre-pass; -1 = no debug view, N = show mip N.
+	GLOBAL_DEF("rendering/gpu_culling/hzb", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/gpu_culling/hzb_debug_mip", PROPERTY_HINT_RANGE, "-1,15,1"), -1);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */
@@ -5721,6 +5740,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
 	dlss_effect = memnew(RendererRD::DLSSEffect);
 	ss_effects = memnew(RendererRD::SSEffects);
+	hzb = memnew(RendererRD::HZB);
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
@@ -5730,6 +5750,11 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (hzb != nullptr) {
+		memdelete(hzb);
+		hzb = nullptr;
+	}
+
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;
