@@ -164,3 +164,90 @@ RID HZB::debug_texture(Ref<RenderSceneBuffersRD> p_render_buffers, int p_mip, fl
 	_dispatch(MODE_DEBUG, all_mips, dest, push_constant);
 	return dest;
 }
+
+GPUOcclusionCull::GPUOcclusionCull() {
+	Vector<String> modes;
+	modes.push_back("\n#define MODE_EARLY\n"); // MODE_EARLY
+	modes.push_back("\n#define MODE_LATE\n"); // MODE_LATE
+
+	// src_args (0) and elements (2) are CPU-written MultiUmaBuffers (BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT),
+	// which must be bound as STORAGE_BUFFER_DYNAMIC; SPIR-V cannot say so, the pipeline layout must.
+	Vector<uint64_t> dynamic_buffers;
+	dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(0, 0));
+	dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(0, 2));
+	shader.initialize(modes, String(), Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
+	shader_version = shader.version_create();
+
+	for (int i = 0; i < MODE_MAX; i++) {
+		pipelines[i] = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, i));
+	}
+}
+
+GPUOcclusionCull::~GPUOcclusionCull() {
+	shader.version_free(shader_version);
+}
+
+void GPUOcclusionCull::early(const Buffers &p_buffers) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	ERR_FAIL_COND(p_buffers.element_count == 0);
+
+	RID shader_rid = shader.version_get_shader(shader_version, MODE_EARLY);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	RD::Uniform u_src(RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC, 0, p_buffers.src_args);
+	RD::Uniform u_dst(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_buffers.dst_args);
+	RD::Uniform u_elements(RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC, 2, p_buffers.elements);
+	RD::Uniform u_history(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_buffers.history);
+	RD::Uniform u_stats(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_buffers.stats);
+
+	PushConstant push_constant = {};
+	push_constant.element_count = p_buffers.element_count;
+
+	RD::get_singleton()->draw_command_begin_label("GPU Occlusion Cull (early)");
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[MODE_EARLY]);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_src, u_dst, u_elements, u_history, u_stats), 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_buffers.element_count, 1, 1);
+	RD::get_singleton()->compute_list_end();
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void GPUOcclusionCull::late(const Buffers &p_buffers, RID p_hzb, Size2i p_hzb_size, uint32_t p_hzb_mips, const Projection &p_view_projection, float p_pad_texels) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+	ERR_FAIL_COND(p_buffers.element_count == 0);
+	ERR_FAIL_COND(p_hzb.is_null());
+
+	RID shader_rid = shader.version_get_shader(shader_version, MODE_LATE);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+
+	RD::Uniform u_src(RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC, 0, p_buffers.src_args);
+	RD::Uniform u_dst(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_buffers.dst_args);
+	RD::Uniform u_elements(RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC, 2, p_buffers.elements);
+	RD::Uniform u_history(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_buffers.history);
+	RD::Uniform u_stats(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_buffers.stats);
+	RD::Uniform u_hzb(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_sampler, p_hzb }));
+
+	PushConstant push_constant = {};
+	MaterialStorage::store_camera(p_view_projection, push_constant.view_projection);
+	push_constant.hzb_size[0] = p_hzb_size.width;
+	push_constant.hzb_size[1] = p_hzb_size.height;
+	push_constant.element_count = p_buffers.element_count;
+	push_constant.hzb_mips = p_hzb_mips;
+	push_constant.pad_texels = p_pad_texels;
+
+	RD::get_singleton()->draw_command_begin_label("GPU Occlusion Cull (late)");
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[MODE_LATE]);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_src, u_dst, u_elements, u_history, u_stats, u_hzb), 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_buffers.element_count, 1, 1);
+	RD::get_singleton()->compute_list_end();
+	RD::get_singleton()->draw_command_end_label();
+}

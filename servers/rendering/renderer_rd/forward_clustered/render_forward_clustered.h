@@ -477,6 +477,26 @@ protected:
 		// Set by _fill_opaque_indirect_args for the render being recorded; RID() when off.
 		RID opaque_indirect_args;
 
+		// hyper-games #259 S3: two-pass GPU occlusion culling of the OPAQUE list (camera only).
+		// One record per element, same order as the args; slot = the instance's rt_index (stable,
+		// dense, recycled on free), which indexes the "visible last frame" history.
+		struct CullElement {
+			float aabb_min[3];
+			uint32_t slot;
+			float aabb_max[3];
+			uint32_t flags; // CULL_ELEMENT_FLAG_*
+		};
+		static_assert(sizeof(CullElement) == 32);
+		static constexpr uint32_t CULL_ELEMENT_FLAG_CULLABLE = 1;
+		MultiUmaBuffer<1u> cull_element_buffer = MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE_CULL_ELEMENTS");
+		RID cull_args_buffer; // GPU-written copy of the args (storage + indirect); what culled draws read.
+		uint32_t cull_args_bytes = 0;
+		RID cull_history_buffer; // uint per slot: 1 = visible after last frame's late test.
+		uint32_t cull_history_slots = 0;
+		RID cull_stats_buffer; // {tested, culled} counters for rendering/gpu_culling/occlusion_stats.
+		uint32_t cull_element_count = 0;
+		bool cull_elements_ready = false; // the element buffer was filled for this render.
+
 		// True when this render can do the WBOIT MRT pass (no MSAA, single view, has buffers).
 		bool oit_pass_available = false;
 
@@ -556,6 +576,10 @@ protected:
 	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
 	// hyper-games #259 S1: after _fill_instance_data(RENDER_LIST_OPAQUE). Sets uses_indirect + the args.
 	void _fill_opaque_indirect_args();
+	// hyper-games #259 S3: early pass before the pre-pass (draw what was visible last frame), late pass
+	// after the HZB (draw the rest that this frame's HZB shows as visible, and record history).
+	bool _gpu_cull_early(const RenderDataRD *p_render_data);
+	void _gpu_cull_late(const RenderDataRD *p_render_data);
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_alpha_only = false);
 
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
@@ -867,6 +891,8 @@ protected:
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
 	RendererRD::HZB *hzb = nullptr; // hyper-games #259 S2
+	RendererRD::GPUOcclusionCull *gpu_cull = nullptr; // hyper-games #259 S3
+	uint64_t gpu_cull_stats_frame = 0;
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;

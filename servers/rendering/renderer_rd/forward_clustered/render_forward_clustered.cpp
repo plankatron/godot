@@ -1009,7 +1009,10 @@ void RenderForwardClustered::_fill_opaque_indirect_args() {
 	RenderList *rl = &render_list[RENDER_LIST_OPAQUE];
 	const uint32_t element_total = rl->elements.size();
 	scene_state.opaque_indirect_args = RID();
-	if (element_total == 0u || !GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/indirect_draws")) {
+	scene_state.cull_elements_ready = false;
+	scene_state.cull_element_count = 0;
+	const bool occlusion = GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion");
+	if (element_total == 0u || !(occlusion || GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/indirect_draws"))) {
 		return;
 	}
 
@@ -1021,6 +1024,19 @@ void RenderForwardClustered::_fill_opaque_indirect_args() {
 	}
 	scene_state.opaque_indirect_buffer.prepare_for_map(false);
 	SceneState::IndirectDrawArgs *args = reinterpret_cast<SceneState::IndirectDrawArgs *>(scene_state.opaque_indirect_buffer.map_raw_for_upload(0u));
+
+	// hyper-games #259 S3: one CullElement per element, filled only when occlusion culling is on.
+	SceneState::CullElement *cull = nullptr;
+	if (occlusion) {
+		const uint32_t cull_bytes = element_total * sizeof(SceneState::CullElement);
+		if (scene_state.cull_element_buffer.get_size(0u) < cull_bytes) {
+			scene_state.cull_element_buffer.uninit();
+			const uint32_t new_elements = Math::nearest_power_of_2_templated(MAX(uint32_t(INSTANCE_DATA_BUFFER_MIN_SIZE), element_total));
+			scene_state.cull_element_buffer.set_storage_size(0u, new_elements * sizeof(SceneState::CullElement));
+		}
+		scene_state.cull_element_buffer.prepare_for_map(false);
+		cull = reinterpret_cast<SceneState::CullElement *>(scene_state.cull_element_buffer.map_raw_for_upload(0u));
+	}
 
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	for (uint32_t i = 0; i < element_total; i++) {
@@ -1040,10 +1056,111 @@ void RenderForwardClustered::_fill_opaque_indirect_args() {
 		args[i * 2u + 0u] = { color_count, element_info.repeat, 0u, 0, 0u };
 		args[i * 2u + 1u] = { depth_count, element_info.repeat, 0u, 0, 0u };
 		element_info.uses_indirect = eligible && color_count > 0u && depth_count > 0u;
+
+		if (cull != nullptr) {
+			// Only stand-alone draws (repeat == 1): an instanced run shares one draw, so no element of it
+			// can be dropped alone. The last element of a run also has repeat 1 but never issues a draw.
+			const AABB &box = inst->transformed_aabb;
+			SceneState::CullElement &ce = cull[i];
+			ce.aabb_min[0] = box.position.x;
+			ce.aabb_min[1] = box.position.y;
+			ce.aabb_min[2] = box.position.z;
+			ce.aabb_max[0] = box.position.x + box.size.x;
+			ce.aabb_max[1] = box.position.y + box.size.y;
+			ce.aabb_max[2] = box.position.z + box.size.z;
+			ce.slot = inst->rt_index;
+			ce.flags = (element_info.uses_indirect && element_info.repeat == 1u) ? SceneState::CULL_ELEMENT_FLAG_CULLABLE : 0u;
+		}
+	}
+
+	if (cull != nullptr) {
+		RD::get_singleton()->buffer_flush(scene_state.cull_element_buffer._get(0u));
+		scene_state.cull_element_count = element_total;
+		scene_state.cull_elements_ready = true;
 	}
 
 	RD::get_singleton()->buffer_flush(scene_state.opaque_indirect_buffer._get(0u));
 	scene_state.opaque_indirect_args = scene_state.opaque_indirect_buffer._get(0u);
+}
+
+bool RenderForwardClustered::_gpu_cull_early(const RenderDataRD *p_render_data) {
+	if (gpu_cull == nullptr || !scene_state.cull_elements_ready || scene_state.cull_element_count == 0u || scene_state.opaque_indirect_args.is_null()) {
+		return false;
+	}
+	RD *rd = RD::get_singleton();
+
+	const uint32_t args_bytes = scene_state.cull_element_count * SceneState::INDIRECT_RECORDS_PER_ELEMENT * sizeof(SceneState::IndirectDrawArgs);
+	if (scene_state.cull_args_bytes < args_bytes) {
+		if (scene_state.cull_args_buffer.is_valid()) {
+			rd->free_rid(scene_state.cull_args_buffer);
+		}
+		scene_state.cull_args_bytes = Math::nearest_power_of_2_templated(MAX(uint32_t(INSTANCE_DATA_BUFFER_MIN_SIZE), scene_state.cull_element_count)) * SceneState::INDIRECT_RECORDS_PER_ELEMENT * sizeof(SceneState::IndirectDrawArgs);
+		scene_state.cull_args_buffer = rd->storage_buffer_create(scene_state.cull_args_bytes, {}, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		// Zeroed: if a cull dispatch ever fails, draws read zero counts (nothing drawn), never garbage.
+		rd->buffer_clear(scene_state.cull_args_buffer, 0, scene_state.cull_args_bytes);
+	}
+
+	// History is indexed by rt_index; grow it with the instance count. A new buffer starts at 0
+	// (nothing visible last frame), so everything is late-tested once: correct, just no early draws.
+	const uint32_t slots_needed = MAX(1u, geometry_instance_rt_index_count);
+	if (scene_state.cull_history_slots < slots_needed) {
+		if (scene_state.cull_history_buffer.is_valid()) {
+			rd->free_rid(scene_state.cull_history_buffer);
+		}
+		scene_state.cull_history_slots = Math::nearest_power_of_2_templated(MAX(1024u, slots_needed));
+		scene_state.cull_history_buffer = rd->storage_buffer_create(scene_state.cull_history_slots * sizeof(uint32_t));
+		rd->buffer_clear(scene_state.cull_history_buffer, 0, scene_state.cull_history_slots * sizeof(uint32_t));
+	}
+
+	if (scene_state.cull_stats_buffer.is_null()) {
+		scene_state.cull_stats_buffer = rd->storage_buffer_create(sizeof(uint32_t) * 2u);
+		rd->buffer_clear(scene_state.cull_stats_buffer, 0, sizeof(uint32_t) * 2u);
+	}
+
+	RendererRD::GPUOcclusionCull::Buffers buffers;
+	buffers.src_args = scene_state.opaque_indirect_args;
+	buffers.dst_args = scene_state.cull_args_buffer;
+	buffers.elements = scene_state.cull_element_buffer._get(0u);
+	buffers.history = scene_state.cull_history_buffer;
+	buffers.stats = scene_state.cull_stats_buffer;
+	buffers.element_count = scene_state.cull_element_count;
+	gpu_cull->early(buffers);
+
+	// From here on every OPAQUE-list draw (pre-pass and opaque pass) reads the culled records.
+	scene_state.opaque_indirect_args = scene_state.cull_args_buffer;
+	return true;
+}
+
+void RenderForwardClustered::_gpu_cull_late(const RenderDataRD *p_render_data) {
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	ERR_FAIL_COND(rb.is_null());
+	ERR_FAIL_COND(!rb->has_texture(RB_SCOPE_GPU_CULLING, RB_HZB));
+
+	const RD::TextureFormat format = rb->get_texture_format(RB_SCOPE_GPU_CULLING, RB_HZB);
+	RID hzb_all = rb->get_texture_slice(RB_SCOPE_GPU_CULLING, RB_HZB, 0, 0, 1, format.mipmaps);
+
+	Projection correction;
+	correction.set_depth_correction(true);
+	const Projection view_projection = correction * p_render_data->scene_data->cam_projection * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+
+	RendererRD::GPUOcclusionCull::Buffers buffers;
+	buffers.src_args = scene_state.opaque_indirect_buffer._get(0u);
+	buffers.dst_args = scene_state.cull_args_buffer;
+	buffers.elements = scene_state.cull_element_buffer._get(0u);
+	buffers.history = scene_state.cull_history_buffer;
+	buffers.stats = scene_state.cull_stats_buffer;
+	buffers.element_count = scene_state.cull_element_count;
+	// One level-0 texel each side covers the TAA/DLSS jitter (not in cam_projection) and rounding.
+	gpu_cull->late(buffers, hzb_all, Size2i(format.width, format.height), format.mipmaps, view_projection, 1.0f);
+
+	if (GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion_stats") && (gpu_cull_stats_frame++ % 8u) == 7u) {
+		// Debug only: a stalling readback of this frame's counters.
+		Vector<uint8_t> data = RD::get_singleton()->buffer_get_data(scene_state.cull_stats_buffer, 0, sizeof(uint32_t) * 2u);
+		if (data.size() == int(sizeof(uint32_t) * 2u)) {
+			const uint32_t *c = reinterpret_cast<const uint32_t *>(data.ptr());
+			print_line(vformat("[GPUCULL] elements %d tested %d culled %d", scene_state.cull_element_count, c[0], c[1]));
+		}
+	}
 }
 
 _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primitive, uint32_t p_indices) {
@@ -2542,6 +2659,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 	base_specialization.material_debug_mode = p_render_data->environment.is_valid() ? SceneShaderForwardClustered::material_debug_mode_from_environment(environment_get_pathtracing_debug_mode(p_render_data->environment)) : 0u;
 
+	// hyper-games #259 S3: occlusion culling needs the pre-pass (its depth feeds the HZB the late test reads).
+	bool gpu_cull_active = false;
+	if (depth_pre_pass && hzb != nullptr && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion")) {
+		RENDER_TIMESTAMP("GPU Occlusion Cull (early)");
+		gpu_cull_active = _gpu_cull_early(p_render_data);
+	}
+
 	if (depth_pre_pass) { //depth pre pass
 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_sdfgi || using_voxelgi);
 		if (needs_pre_resolve) {
@@ -2584,9 +2708,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 
 		// hyper-games #259 S2: MIN depth pyramid from this frame's pre-pass depth (camera views only).
-		if (hzb != nullptr && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/hzb")) {
+		if (hzb != nullptr && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (gpu_cull_active || GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/hzb"))) {
 			RENDER_TIMESTAMP("GPU Culling HZB");
 			hzb->build(rb, use_msaa ? rb->get_depth_msaa(0) : rb->get_depth_texture(0), rb->get_internal_size(), use_msaa ? texture_multisamples[msaa] : 1);
+		}
+		if (gpu_cull_active) {
+			RENDER_TIMESTAMP("GPU Occlusion Cull (late)");
+			_gpu_cull_late(p_render_data);
 		}
 	}
 
@@ -5561,6 +5689,10 @@ RenderForwardClustered::RenderForwardClustered() {
 	// hyper-games #259 S2: build a MIN depth pyramid after the depth pre-pass; -1 = no debug view, N = show mip N.
 	GLOBAL_DEF("rendering/gpu_culling/hzb", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/gpu_culling/hzb_debug_mip", PROPERTY_HINT_RANGE, "-1,15,1"), -1);
+	// hyper-games #259 S3: two-pass occlusion culling of eligible opaque draws (camera only; implies the
+	// indirect draws and the HZB). occlusion_stats prints tested/culled counts (stalls; debug only).
+	GLOBAL_DEF("rendering/gpu_culling/occlusion", false);
+	GLOBAL_DEF("rendering/gpu_culling/occlusion_stats", false);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */
@@ -5741,6 +5873,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	dlss_effect = memnew(RendererRD::DLSSEffect);
 	ss_effects = memnew(RendererRD::SSEffects);
 	hzb = memnew(RendererRD::HZB);
+	gpu_cull = memnew(RendererRD::GPUOcclusionCull);
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
@@ -5753,6 +5886,10 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (hzb != nullptr) {
 		memdelete(hzb);
 		hzb = nullptr;
+	}
+	if (gpu_cull != nullptr) {
+		memdelete(gpu_cull);
+		gpu_cull = nullptr;
 	}
 
 	if (ss_effects != nullptr) {
@@ -5820,6 +5957,16 @@ RenderForwardClustered::~RenderForwardClustered() {
 			scene_state.instance_buffer[i].uninit();
 		}
 		scene_state.opaque_indirect_buffer.uninit();
+		scene_state.cull_element_buffer.uninit();
+		if (scene_state.cull_args_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(scene_state.cull_args_buffer);
+		}
+		if (scene_state.cull_history_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(scene_state.cull_history_buffer);
+		}
+		if (scene_state.cull_stats_buffer.is_valid()) {
+			RD::get_singleton()->free_rid(scene_state.cull_stats_buffer);
+		}
 		memdelete_arr(scene_state.lightmap_captures);
 	}
 
