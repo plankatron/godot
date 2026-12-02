@@ -681,6 +681,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (indirect) {
 				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+			} else if (element_info.uses_indirect && p_params->indirect_args.is_valid()) {
+				// hyper-games #259 S1: same draw, args read from the OPAQUE list's indirect buffer.
+				const uint32_t record = (i + p_params->element_offset) * SceneState::INDIRECT_RECORDS_PER_ELEMENT + ((shadow_pass || p_pass_mode == PASS_MODE_DEPTH) ? 1u : 0u);
+				RD::get_singleton()->draw_list_draw_indirect(draw_list, true, p_params->indirect_args, record * sizeof(SceneState::IndirectDrawArgs), 1, 0);
 			} else {
 				RD::get_singleton()->draw_list_draw(draw_list, index_array_rd.is_valid(), instance_count);
 			}
@@ -993,6 +997,53 @@ void RenderForwardClustered::_fill_instance_data(RenderListType p_render_list, i
 	if (p_update_buffer && element_total > 0u) {
 		RenderingDevice::get_singleton()->buffer_flush(scene_state.instance_buffer[p_render_list]._get(0u));
 	}
+}
+
+// hyper-games #259 S1: one indexed-indirect arg record per OPAQUE element and per surface
+// (record 2i = surf->surface for colour/normal-roughness passes, 2i+1 = surf->surface_shadow for
+// the depth pre-pass), each equal to the direct draw it replaces: {index_count(lod), repeat, 0, 0, 0}.
+// The LOD's index range lives in the bound index array, so first_index stays 0. Elements that
+// draw any other way (multimesh, particles, skinned/blend-shape mesh instances, trails,
+// non-indexed) keep uses_indirect = 0 and the direct path.
+void RenderForwardClustered::_fill_opaque_indirect_args() {
+	RenderList *rl = &render_list[RENDER_LIST_OPAQUE];
+	const uint32_t element_total = rl->elements.size();
+	scene_state.opaque_indirect_args = RID();
+	if (element_total == 0u || !GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/indirect_draws")) {
+		return;
+	}
+
+	const uint32_t req_bytes = element_total * SceneState::INDIRECT_RECORDS_PER_ELEMENT * sizeof(SceneState::IndirectDrawArgs);
+	if (scene_state.opaque_indirect_buffer.get_size(0u) < req_bytes) {
+		scene_state.opaque_indirect_buffer.uninit();
+		const uint32_t new_elements = Math::nearest_power_of_2_templated(MAX(uint32_t(INSTANCE_DATA_BUFFER_MIN_SIZE), element_total));
+		scene_state.opaque_indirect_buffer.set_indirect_size(0u, new_elements * SceneState::INDIRECT_RECORDS_PER_ELEMENT * sizeof(SceneState::IndirectDrawArgs));
+	}
+	scene_state.opaque_indirect_buffer.prepare_for_map(false);
+	SceneState::IndirectDrawArgs *args = reinterpret_cast<SceneState::IndirectDrawArgs *>(scene_state.opaque_indirect_buffer.map_raw_for_upload(0u));
+
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	for (uint32_t i = 0; i < element_total; i++) {
+		GeometryInstanceSurfaceDataCache *surf = rl->elements[i];
+		const GeometryInstanceForwardClustered *inst = surf->owner;
+		RenderElementInfo &element_info = rl->element_info[i];
+
+		uint32_t color_count = 0;
+		uint32_t depth_count = 0;
+		const bool eligible = !(inst->base_flags & (INSTANCE_DATA_FLAG_MULTIMESH | INSTANCE_DATA_FLAG_PARTICLES)) && inst->instance_count <= 1 && !inst->mesh_instance.is_valid() && !(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) && surf->surface && surf->surface_shadow;
+		if (eligible) {
+			color_count = mesh_storage->mesh_surface_get_index_count(surf->surface, element_info.lod_index);
+			depth_count = mesh_storage->mesh_surface_get_index_count(surf->surface_shadow, element_info.lod_index);
+		}
+
+		// Write every record (also for ineligible elements) so no stale bytes are ever read.
+		args[i * 2u + 0u] = { color_count, element_info.repeat, 0u, 0, 0u };
+		args[i * 2u + 1u] = { depth_count, element_info.repeat, 0u, 0, 0u };
+		element_info.uses_indirect = eligible && color_count > 0u && depth_count > 0u;
+	}
+
+	RD::get_singleton()->buffer_flush(scene_state.opaque_indirect_buffer._get(0u));
+	scene_state.opaque_indirect_args = scene_state.opaque_indirect_buffer._get(0u);
 }
 
 _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primitive, uint32_t p_indices) {
@@ -2289,6 +2340,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	int *render_info = p_render_data->render_info ? p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE] : (int *)nullptr;
 	_fill_instance_data(RENDER_LIST_OPAQUE, render_info);
+	_fill_opaque_indirect_args();
 	_fill_instance_data(RENDER_LIST_MOTION, render_info);
 	_fill_instance_data(RENDER_LIST_ALPHA, render_info);
 	_fill_instance_data(RENDER_LIST_OIT, render_info);
@@ -2511,6 +2563,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
 		RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, depth_pass_mode, 0, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+		render_list_params.indirect_args = scene_state.opaque_indirect_args; // hyper-games #259 S1
 		_render_list_with_draw_list(&render_list_params, depth_framebuffer, RD::DrawFlags(needs_pre_resolve ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_ALL), depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
 
 		RD::get_singleton()->draw_command_end_label();
@@ -2602,6 +2655,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			uint32_t opaque_color_pass_flags = using_motion_pass ? (color_pass_flags & ~uint32_t(COLOR_PASS_FLAG_MOTION_VECTORS)) : color_pass_flags;
 			RID opaque_framebuffer = using_motion_pass ? rb_data->get_color_pass_fb(opaque_color_pass_flags) : color_framebuffer;
 			RenderListParameters render_list_params(render_list[RENDER_LIST_OPAQUE].elements.ptr(), render_list[RENDER_LIST_OPAQUE].element_info.ptr(), render_list[RENDER_LIST_OPAQUE].elements.size(), reverse_cull, PASS_MODE_COLOR, opaque_color_pass_flags, rb_data.is_null(), p_render_data->directional_light_soft_shadows, rp_uniform_set, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_WIREFRAME, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, p_render_data->scene_data->view_count, 0, base_specialization, !is_reflection_probe);
+			render_list_params.indirect_args = scene_state.opaque_indirect_args; // hyper-games #259 S1
 			_render_list_with_draw_list(&render_list_params, opaque_framebuffer, RD::DrawFlags(load_color ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_COLOR_ALL) | (depth_pre_pass ? RD::DRAW_DEFAULT_ALL : RD::DRAW_CLEAR_DEPTH), c, 0.0f, 0u, p_render_data->render_region);
 		}
 
@@ -5486,6 +5540,8 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 
 RenderForwardClustered::RenderForwardClustered() {
 	singleton = this;
+	// hyper-games #259 S1: draw eligible OPAQUE elements through indexed-indirect args (same image).
+	GLOBAL_DEF("rendering/gpu_culling/indirect_draws", false);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */
@@ -5738,6 +5794,7 @@ RenderForwardClustered::~RenderForwardClustered() {
 		for (uint32_t i = 0; i < RENDER_LIST_MAX; i++) {
 			scene_state.instance_buffer[i].uninit();
 		}
+		scene_state.opaque_indirect_buffer.uninit();
 		memdelete_arr(scene_state.lightmap_captures);
 	}
 

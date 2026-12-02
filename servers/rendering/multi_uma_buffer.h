@@ -115,6 +115,7 @@ enum class MultiUmaBufferType : uint8_t {
 	UNIFORM,
 	STORAGE,
 	VERTEX,
+	INDIRECT, // Storage + indirect usage: per-frame CPU-written draw arguments (hyper-games #259).
 };
 
 /// Interface for making it easier to work with UMA.
@@ -303,6 +304,9 @@ class MultiUmaBuffer : public MultiUmaBufferBase {
 				case MultiUmaBufferType::VERTEX:
 					buffer = rd->vertex_buffer_create(info.size_bytes, Vector<uint8_t>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
 					break;
+				case MultiUmaBufferType::INDIRECT:
+					buffer = rd->storage_buffer_create(info.size_bytes, Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT, RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
+					break;
 				case MultiUmaBufferType::UNIFORM:
 				default:
 					buffer = rd->uniform_buffer_create(info.size_bytes, Vector<uint8_t>(), RD::BUFFER_CREATION_DYNAMIC_PERSISTENT_BIT);
@@ -340,6 +344,10 @@ public:
 
 	void set_vertex_size(uint32_t p_idx, uint32_t p_size_bytes) {
 		set_size(p_idx, p_size_bytes, MultiUmaBufferType::VERTEX);
+	}
+
+	void set_indirect_size(uint32_t p_idx, uint32_t p_size_bytes) {
+		set_size(p_idx, p_size_bytes, MultiUmaBufferType::INDIRECT);
 	}
 
 	uint32_t get_size(uint32_t p_idx) const { return buffer_info[p_idx].size_bytes; }

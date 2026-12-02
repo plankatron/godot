@@ -273,6 +273,9 @@ protected:
 		bool use_directional_soft_shadow = false;
 		SceneShaderForwardClustered::ShaderSpecialization base_specialization = {};
 		bool use_material_feedback = false;
+		// hyper-games #259: the OPAQUE list's indexed-indirect args (SceneState::opaque_indirect_args),
+		// read for elements with RenderElementInfo::uses_indirect. Invalid = every draw is direct.
+		RID indirect_args;
 
 		RenderListParameters(GeometryInstanceSurfaceDataCache **p_elements, RenderElementInfo *p_element_info, int p_element_count, bool p_reverse_cull, PassMode p_pass_mode, uint32_t p_color_pass_flags, bool p_no_gi, bool p_use_directional_soft_shadows, RID p_render_pass_uniform_set, bool p_force_wireframe = false, const Vector2 &p_uv_offset = Vector2(), float p_lod_distance_multiplier = 0.0, float p_screen_mesh_lod_threshold = 0.0, uint32_t p_view_count = 1, uint32_t p_element_offset = 0, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization = {}, bool p_use_material_feedback = false) {
 			elements = p_elements;
@@ -457,6 +460,22 @@ protected:
 		MultiUmaBuffer<1u> instance_buffer[RENDER_LIST_MAX] = { MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE"), MultiUmaBuffer<1u>("RENDER_LIST_MOTION"), MultiUmaBuffer<1u>("RENDER_LIST_ALPHA"), MultiUmaBuffer<1u>("RENDER_LIST_SECONDARY"), MultiUmaBuffer<1u>("RENDER_LIST_OIT") };
 		InstanceData *curr_gpu_ptr[RENDER_LIST_MAX] = {};
 
+		// hyper-games #259 S1: indexed-indirect draw arguments for RENDER_LIST_OPAQUE, two records per
+		// element: [0] for passes that draw surf->surface, [1] for those that draw surf->surface_shadow
+		// (shadow + PASS_MODE_DEPTH). Same layout as VkDrawIndexedIndirectCommand.
+		struct IndirectDrawArgs {
+			uint32_t index_count;
+			uint32_t instance_count;
+			uint32_t first_index;
+			int32_t vertex_offset;
+			uint32_t first_instance;
+		};
+		static_assert(sizeof(IndirectDrawArgs) == 20);
+		static constexpr uint32_t INDIRECT_RECORDS_PER_ELEMENT = 2;
+		MultiUmaBuffer<1u> opaque_indirect_buffer = MultiUmaBuffer<1u>("RENDER_LIST_OPAQUE_INDIRECT");
+		// Set by _fill_opaque_indirect_args for the render being recorded; RID() when off.
+		RID opaque_indirect_args;
+
 		// True when this render can do the WBOIT MRT pass (no MSAA, single view, has buffers).
 		bool oit_pass_available = false;
 
@@ -517,6 +536,8 @@ protected:
 
 				// This value is not part of the sort key as there are no more available bits.
 				uint32_t uses_lightmap_specular : 1;
+				// hyper-games #259: this element's draw is read from SceneState::opaque_indirect_args.
+				uint32_t uses_indirect : 1;
 			};
 			uint32_t value;
 		};
@@ -532,6 +553,8 @@ protected:
 	void _render_list_with_draw_list(RenderListParameters *p_params, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags = RD::DRAW_DEFAULT_ALL, const Vector<Color> &p_clear_color_values = Vector<Color>(), float p_clear_depth_value = 0.0, uint32_t p_clear_stencil_value = 0, const Rect2 &p_region = Rect2());
 
 	void _fill_instance_data(RenderListType p_render_list, int *p_render_info = nullptr, uint32_t p_offset = 0, int32_t p_max_elements = -1, bool p_update_buffer = true);
+	// hyper-games #259 S1: after _fill_instance_data(RENDER_LIST_OPAQUE). Sets uses_indirect + the args.
+	void _fill_opaque_indirect_args();
 	void _fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi = false, bool p_using_opaque_gi = false, bool p_using_motion_pass = false, bool p_append = false, bool p_alpha_only = false);
 
 	HashMap<Size2i, RID> sdfgi_framebuffer_size_cache;
