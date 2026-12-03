@@ -31,6 +31,7 @@
 #include "render_forward_clustered.h"
 
 #include "core/config/project_settings.h"
+#include "core/object/callable_mp.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -1039,6 +1040,10 @@ void RenderForwardClustered::_fill_opaque_indirect_args() {
 	}
 
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	// S4c experiment (debug): cull against the mesh's own vertex bounds instead of the instance AABB
+	// (which a custom AABB may enlarge, e.g. dc-terrain's full-grid chunk boxes). Only safe when no
+	// vertex shader moves vertices outside them, so it is a measurement switch, off by default.
+	const bool mesh_bounds = cull != nullptr && GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion_debug_mesh_bounds");
 	for (uint32_t i = 0; i < element_total; i++) {
 		GeometryInstanceSurfaceDataCache *surf = rl->elements[i];
 		const GeometryInstanceForwardClustered *inst = surf->owner;
@@ -1060,7 +1065,10 @@ void RenderForwardClustered::_fill_opaque_indirect_args() {
 		if (cull != nullptr) {
 			// Only stand-alone draws (repeat == 1): an instanced run shares one draw, so no element of it
 			// can be dropped alone. The last element of a run also has repeat 1 but never issues a draw.
-			const AABB &box = inst->transformed_aabb;
+			AABB box = inst->transformed_aabb;
+			if (mesh_bounds && inst->data->base_type == RSE::INSTANCE_MESH) {
+				box = inst->transform.xform(mesh_storage->mesh_get_aabb(inst->data->base, RID()));
+			}
 			SceneState::CullElement &ce = cull[i];
 			ce.aabb_min[0] = box.position.x;
 			ce.aabb_min[1] = box.position.y;
@@ -1115,8 +1123,8 @@ bool RenderForwardClustered::_gpu_cull_early(const RenderDataRD *p_render_data) 
 	}
 
 	if (scene_state.cull_stats_buffer.is_null()) {
-		scene_state.cull_stats_buffer = rd->storage_buffer_create(sizeof(uint32_t) * 2u);
-		rd->buffer_clear(scene_state.cull_stats_buffer, 0, sizeof(uint32_t) * 2u);
+		scene_state.cull_stats_buffer = rd->storage_buffer_create(sizeof(uint32_t) * GPU_CULL_STATS_WORDS);
+		rd->buffer_clear(scene_state.cull_stats_buffer, 0, sizeof(uint32_t) * GPU_CULL_STATS_WORDS);
 	}
 
 	RendererRD::GPUOcclusionCull::Buffers buffers;
@@ -1155,14 +1163,30 @@ void RenderForwardClustered::_gpu_cull_late(const RenderDataRD *p_render_data) {
 	// One level-0 texel each side covers the TAA/DLSS jitter (not in cam_projection) and rounding.
 	gpu_cull->late(buffers, hzb_all, Size2i(format.width, format.height), format.mipmaps, view_projection, 1.0f);
 
-	if (GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion_stats") && (gpu_cull_stats_frame++ % 8u) == 7u) {
-		// Debug only: a stalling readback of this frame's counters.
-		Vector<uint8_t> data = RD::get_singleton()->buffer_get_data(scene_state.cull_stats_buffer, 0, sizeof(uint32_t) * 2u);
-		if (data.size() == int(sizeof(uint32_t) * 2u)) {
+	// S4b: this test's counts, for the idle decision (no stall; arrives a few frames later).
+	RD::get_singleton()->buffer_get_data_async(scene_state.cull_stats_buffer, callable_mp_static(&RenderForwardClustered::_gpu_cull_stats_ready), 0, sizeof(uint32_t) * GPU_CULL_STATS_WORDS);
+
+	if (GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion_stats")) {
+		// Debug only: a stalling readback of this frame's counters, every test (so a gate can count tests).
+		gpu_cull_stats_frame++;
+		Vector<uint8_t> data = RD::get_singleton()->buffer_get_data(scene_state.cull_stats_buffer, 0, sizeof(uint32_t) * GPU_CULL_STATS_WORDS);
+		if (data.size() == int(sizeof(uint32_t) * GPU_CULL_STATS_WORDS)) {
 			const uint32_t *c = reinterpret_cast<const uint32_t *>(data.ptr());
-			print_line(vformat("[GPUCULL] elements %d tested %d culled %d", scene_state.cull_element_count, c[0], c[1]));
+			print_line(vformat("[GPUCULL] elements %d tested %d culled %d hidden %d late %d test %d frame %d", scene_state.cull_element_count, c[0], c[1], c[2], c[3], gpu_cull_stats_frame, RSG::rasterizer->get_frame_number()));
 		}
 	}
+}
+
+void RenderForwardClustered::_gpu_cull_stats_ready(const Vector<uint8_t> &p_data) {
+	RenderForwardClustered *self = gpu_cull_stats_target;
+	if (self == nullptr || p_data.size() < int(sizeof(uint32_t) * GPU_CULL_STATS_WORDS)) {
+		return;
+	}
+	const uint32_t *c = reinterpret_cast<const uint32_t *>(p_data.ptr());
+	// Idle only when a test ran on something, found nothing hidden, AND drew nothing late: a late-drawn
+	// object was missing from the depth that test read, so "nothing hidden" would be unproven (measured
+	// 12-03: the first test after a view change saw 0 of 52 hidden in the shaft, 21 of 158 in the chamber).
+	self->gpu_cull_idle = c[0] > 0u && c[2] == 0u && c[3] == 0u;
 }
 
 _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primitive, uint32_t p_indices) {
@@ -2664,8 +2688,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// hyper-games #259 S3: occlusion culling needs the pre-pass (its depth feeds the HZB the late test reads).
 	bool gpu_cull_active = false;
 	if (depth_pre_pass && hzb != nullptr && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion")) {
-		RENDER_TIMESTAMP("GPU Occlusion Cull (early)");
-		gpu_cull_active = _gpu_cull_early(p_render_data);
+		// S4b: nothing was hidden at the last test => skip it all (everything draws) until the re-test.
+		const bool skip_idle = GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/occlusion_skip_idle");
+		if (!skip_idle || !gpu_cull_idle || gpu_cull_frames_since_test + 1u >= GPU_CULL_IDLE_RETEST_FRAMES) {
+			RENDER_TIMESTAMP("GPU Occlusion Cull (early)");
+			gpu_cull_active = _gpu_cull_early(p_render_data);
+			gpu_cull_frames_since_test = 0;
+		} else {
+			gpu_cull_frames_since_test++;
+		}
 	}
 
 	if (depth_pre_pass) { //depth pre pass
@@ -4509,6 +4540,7 @@ void RenderForwardClustered::sub_surface_scattering_set_scale(float p_scale, flo
 }
 
 RenderForwardClustered *RenderForwardClustered::singleton = nullptr;
+RenderForwardClustered *RenderForwardClustered::gpu_cull_stats_target = nullptr;
 
 void RenderForwardClustered::sdfgi_update(const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, const Vector3 &p_world_position) {
 	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
@@ -5686,6 +5718,7 @@ void RenderForwardClustered::_update_shader_quality_settings() {
 
 RenderForwardClustered::RenderForwardClustered() {
 	singleton = this;
+	gpu_cull_stats_target = this;
 	// hyper-games #259 S1: draw eligible OPAQUE elements through indexed-indirect args (same image).
 	GLOBAL_DEF("rendering/gpu_culling/indirect_draws", false);
 	// hyper-games #259 S2: build a MIN depth pyramid after the depth pre-pass; -1 = no debug view, N = show mip N.
@@ -5695,6 +5728,10 @@ RenderForwardClustered::RenderForwardClustered() {
 	// indirect draws and the HZB). occlusion_stats prints tested/culled counts (stalls; debug only).
 	GLOBAL_DEF("rendering/gpu_culling/occlusion", false);
 	GLOBAL_DEF("rendering/gpu_culling/occlusion_stats", false);
+	// S4b: skip the cull while the last test found nothing hidden (re-tests every 8 frames). Off = test every frame.
+	GLOBAL_DEF("rendering/gpu_culling/occlusion_skip_idle", true);
+	// S4c experiment: test the mesh's vertex bounds, not the (custom) instance AABB. Debug only.
+	GLOBAL_DEF("rendering/gpu_culling/occlusion_debug_mesh_bounds", false);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */
@@ -5885,6 +5922,7 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	gpu_cull_stats_target = nullptr; // hyper-games #259 S4b: a late stats callback must not touch us.
 	if (hzb != nullptr) {
 		memdelete(hzb);
 		hzb = nullptr;

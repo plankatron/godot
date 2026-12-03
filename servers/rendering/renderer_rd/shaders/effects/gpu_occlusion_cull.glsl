@@ -57,7 +57,11 @@ history;
 
 layout(set = 0, binding = 4, std430) restrict buffer Stats {
 	uint tested;
-	uint culled;
+	uint culled; // hidden and not drawn early: skipped this frame
+	uint hidden; // found hidden by this test (would be culled next frame); the idle skip reads this
+	// visible but not drawn early, so drawn by the late pass only and ABSENT from the pre-pass depth this
+	// test read: anything behind them was not seen as hidden. hidden == 0 proves nothing unless late == 0.
+	uint late;
 }
 stats;
 
@@ -138,6 +142,8 @@ void main() {
 		// Reset the counters each frame (the late pass is a later dispatch, so this lands first).
 		stats.tested = 0u;
 		stats.culled = 0u;
+		stats.hidden = 0u;
+		stats.late = 0u;
 	}
 	DrawArgs color = src_args.data[i * 2u];
 	DrawArgs depth = src_args.data[i * 2u + 1u];
@@ -159,11 +165,15 @@ void main() {
 	bool drawn_early = dst_args.data[i * 2u + 1u].instance_count != 0u;
 	if (visible && !drawn_early) {
 		dst_args.data[i * 2u].instance_count = src_args.data[i * 2u].instance_count;
+		atomicAdd(stats.late, 1u);
 	}
 	history.data[e.slot] = visible ? 1u : 0u;
 	atomicAdd(stats.tested, 1u);
-	if (!visible && !drawn_early) {
-		atomicAdd(stats.culled, 1u);
+	if (!visible) {
+		atomicAdd(stats.hidden, 1u);
+		if (!drawn_early) {
+			atomicAdd(stats.culled, 1u);
+		}
 	}
 #endif
 }

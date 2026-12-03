@@ -893,6 +893,15 @@ protected:
 	RendererRD::HZB *hzb = nullptr; // hyper-games #259 S2
 	RendererRD::GPUOcclusionCull *gpu_cull = nullptr; // hyper-games #259 S3
 	uint64_t gpu_cull_stats_frame = 0;
+	// hyper-games #259 S4b: when the last test found nothing hidden, skip the cull (early, HZB, late) and
+	// draw everything; re-test every GPU_CULL_IDLE_RETEST_FRAMES. Skipping never hides anything.
+	// The counts arrive by buffer_get_data_async (a few frames late, no stall).
+	static constexpr uint32_t GPU_CULL_IDLE_RETEST_FRAMES = 8;
+	static constexpr uint32_t GPU_CULL_STATS_WORDS = 4; // {tested, culled, hidden, late}
+	bool gpu_cull_idle = false;
+	uint32_t gpu_cull_frames_since_test = 0;
+	static RenderForwardClustered *gpu_cull_stats_target; // = this while alive (not the shared singleton)
+	static void _gpu_cull_stats_ready(const Vector<uint8_t> &p_data);
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
