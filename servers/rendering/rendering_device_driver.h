@@ -201,6 +201,13 @@ public:
 	virtual void buffer_unmap(BufferID p_buffer) = 0;
 	virtual uint8_t *buffer_persistent_map_advance(BufferID p_buffer, uint64_t p_frames_drawn) = 0;
 	virtual uint64_t buffer_get_dynamic_offsets(Span<BufferID> p_buffers) = 0;
+	// hyper-games #259: byte offset of the current frame's copy inside a BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT
+	// buffer, for commands that read the buffer directly instead of through a dynamic descriptor
+	// (indirect draws). Drivers that lay out per-frame copies must override it.
+	virtual uint64_t buffer_get_dynamic_frame_offset(BufferID p_buffer) {
+		ERR_PRINT_ONCE("buffer_get_dynamic_frame_offset() is not implemented by this driver: indirect draws from a dynamic persistent buffer read the first frame's copy.");
+		return 0;
+	}
 	virtual void buffer_flush(BufferID p_buffer) {}
 	// Only for a buffer with BUFFER_USAGE_DEVICE_ADDRESS_BIT.
 	virtual uint64_t buffer_get_device_address(BufferID p_buffer) = 0;

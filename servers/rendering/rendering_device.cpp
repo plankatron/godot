@@ -6781,6 +6781,11 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 		}
 	}
 
+	// hyper-games #259: a dynamic persistent buffer holds one copy per frame and the CPU wrote this frame's
+	// (buffer_persistent_map_advance); descriptors select it with a dynamic offset, so an indirect draw must
+	// too, or it reads whichever copy sits first (stale args from an older frame: 1-frame holes).
+	const uint64_t frame_offset = buffer->usage.has_flag(RDD::BUFFER_USAGE_DYNAMIC_PERSISTENT_BIT) ? driver->buffer_get_dynamic_frame_offset(buffer->driver_id) : 0u;
+
 	if (p_use_indices) {
 #ifdef DEBUG_ENABLED
 		ERR_FAIL_COND_MSG(!draw_list.validation.index_array_count,
@@ -6792,11 +6797,11 @@ void RenderingDevice::draw_list_draw_indirect(DrawListID p_list, bool p_use_indi
 
 		ERR_FAIL_COND_MSG(p_offset + 20 > buffer->size, "Offset provided (+20) is past the end of buffer.");
 
-		draw_graph.add_draw_list_draw_indexed_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride);
+		draw_graph.add_draw_list_draw_indexed_indirect(buffer->driver_id, p_offset + frame_offset, p_draw_count, p_stride);
 	} else {
 		ERR_FAIL_COND_MSG(p_offset + 16 > buffer->size, "Offset provided (+16) is past the end of buffer.");
 
-		draw_graph.add_draw_list_draw_indirect(buffer->driver_id, p_offset, p_draw_count, p_stride);
+		draw_graph.add_draw_list_draw_indirect(buffer->driver_id, p_offset + frame_offset, p_draw_count, p_stride);
 	}
 
 	draw_list.state.draw_count++;

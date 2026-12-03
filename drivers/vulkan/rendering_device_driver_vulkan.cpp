@@ -2570,6 +2570,15 @@ uint64_t RenderingDeviceDriverVulkan::buffer_get_dynamic_offsets(Span<BufferID> 
 	return mask;
 }
 
+uint64_t RenderingDeviceDriverVulkan::buffer_get_dynamic_frame_offset(BufferID p_buffer) {
+	// Same layout as buffer_persistent_map_advance(): frame_count copies of `size` bytes each.
+	const BufferDynamicInfo *buf_info = (const BufferDynamicInfo *)p_buffer.id;
+	if (!buf_info->is_dynamic()) {
+		return 0;
+	}
+	return uint64_t(buf_info->frame_idx) * buf_info->size;
+}
+
 void RenderingDeviceDriverVulkan::buffer_flush(BufferID p_buffer) {
 	BufferDynamicInfo *buf_info = (BufferDynamicInfo *)p_buffer.id;
 
