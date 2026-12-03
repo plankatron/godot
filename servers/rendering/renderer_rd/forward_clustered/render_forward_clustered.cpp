@@ -410,6 +410,11 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[i];
 		const RenderElementInfo &element_info = p_params->element_info[i];
 
+		if (p_params->indirect_only && !(element_info.uses_indirect && p_params->indirect_args.is_valid())) {
+			i += element_info.repeat - 1; // Drawn already (directly, by the early pre-pass).
+			continue;
+		}
+
 		if (p_pass_mode == PASS_MODE_COLOR && surf->color_pass_inclusion_mask && (p_color_pass_flags & surf->color_pass_inclusion_mask) == 0) {
 			// Some surfaces can be repeated in multiple render lists. We exclude them from being rendered on the color pass based on the
 			// features supported by the pass compared to the exclusion mask.
@@ -2725,6 +2730,27 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RD::get_singleton()->draw_command_end_label();
 
+		// hyper-games #259 S2: MIN depth pyramid from this frame's pre-pass depth (camera views only).
+		if (hzb != nullptr && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (gpu_cull_active || GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/hzb"))) {
+			RENDER_TIMESTAMP("GPU Culling HZB");
+			hzb->build(rb, use_msaa ? rb->get_depth_msaa(0) : rb->get_depth_texture(0), rb->get_internal_size(), use_msaa ? texture_multisamples[msaa] : 1);
+		}
+		if (gpu_cull_active) {
+			RENDER_TIMESTAMP("GPU Occlusion Cull (late)");
+			_gpu_cull_late(p_render_data);
+
+			// Late depth pre-pass: what the late test drew has no depth yet, and the opaque pass tests
+			// EQUAL against the pre-pass depth, so without this those objects vanish for a frame (measured
+			// 12-03 on the camera path: 8 of 2041 frames, up to 650k px). Depth records = late draws only.
+			RENDER_TIMESTAMP("Render Depth Pre-Pass (late)");
+			RD::get_singleton()->draw_command_begin_label("Render Depth Pre-Pass (late)");
+			RenderListParameters late_params = render_list_params;
+			late_params.indirect_args = scene_state.opaque_indirect_args;
+			late_params.indirect_only = true;
+			_render_list_with_draw_list(&late_params, depth_framebuffer, RD::DRAW_DEFAULT_ALL, depth_pass_clear, 0.0f, 0u, p_render_data->render_region);
+			RD::get_singleton()->draw_command_end_label();
+		}
+
 		if (use_msaa) {
 			RENDER_TIMESTAMP("Resolve Depth Pre-Pass (MSAA)");
 			RD::get_singleton()->draw_command_begin_label("Resolve Depth Pre-Pass (MSAA)");
@@ -2738,16 +2764,6 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				}
 			}
 			RD::get_singleton()->draw_command_end_label();
-		}
-
-		// hyper-games #259 S2: MIN depth pyramid from this frame's pre-pass depth (camera views only).
-		if (hzb != nullptr && rb.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (gpu_cull_active || GLOBAL_GET_CACHED(bool, "rendering/gpu_culling/hzb"))) {
-			RENDER_TIMESTAMP("GPU Culling HZB");
-			hzb->build(rb, use_msaa ? rb->get_depth_msaa(0) : rb->get_depth_texture(0), rb->get_internal_size(), use_msaa ? texture_multisamples[msaa] : 1);
-		}
-		if (gpu_cull_active) {
-			RENDER_TIMESTAMP("GPU Occlusion Cull (late)");
-			_gpu_cull_late(p_render_data);
 		}
 	}
 

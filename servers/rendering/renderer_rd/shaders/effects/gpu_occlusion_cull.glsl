@@ -11,7 +11,8 @@
 //   MODE_EARLY (before the pre-pass): copy every record; a cullable element is drawn in
 //     BOTH passes only if its instance was visible after last frame's late test.
 //   MODE_LATE (after the HZB of this frame's pre-pass): test every cullable element
-//     against the HZB; visible and not drawn early => draw it in the opaque pass.
+//     against the HZB; visible and not drawn early => draw it in the opaque pass AND in the
+//     late depth pre-pass (depth records now hold only those late draws).
 //     History = this test's result.
 // Conservative: anything touching or behind the near plane, or not provably behind
 // the farthest depth under its screen rectangle, is visible.
@@ -156,7 +157,11 @@ void main() {
 #endif
 
 #ifdef MODE_LATE
+	// The depth records are re-used for the LATE depth pre-pass, which draws only what this test adds
+	// (so the opaque pass, which tests EQUAL against the pre-pass depth, finds those objects' depth).
+	// Everything drawn early is already in the depth buffer: its late depth record is 0.
 	if (!cullable) {
+		dst_args.data[i * 2u + 1u].instance_count = 0u;
 		return;
 	}
 	bool visible = is_visible(e);
@@ -165,7 +170,10 @@ void main() {
 	bool drawn_early = dst_args.data[i * 2u + 1u].instance_count != 0u;
 	if (visible && !drawn_early) {
 		dst_args.data[i * 2u].instance_count = src_args.data[i * 2u].instance_count;
+		dst_args.data[i * 2u + 1u].instance_count = src_args.data[i * 2u + 1u].instance_count;
 		atomicAdd(stats.late, 1u);
+	} else {
+		dst_args.data[i * 2u + 1u].instance_count = 0u;
 	}
 	history.data[e.slot] = visible ? 1u : 0u;
 	atomicAdd(stats.tested, 1u);
