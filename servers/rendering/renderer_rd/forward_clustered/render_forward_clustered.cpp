@@ -1069,7 +1069,9 @@ void RenderForwardClustered::_fill_opaque_indirect_args() {
 			ce.aabb_max[1] = box.position.y + box.size.y;
 			ce.aabb_max[2] = box.position.z + box.size.z;
 			ce.slot = inst->rt_index;
-			ce.flags = (element_info.uses_indirect && element_info.repeat == 1u) ? SceneState::CULL_ELEMENT_FLAG_CULLABLE : 0u;
+			// Opt-out: INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING / instance_set_ignore_culling (e.g. a mesh whose
+			// vertex shader draws outside its AABB) is never culled.
+			ce.flags = (element_info.uses_indirect && element_info.repeat == 1u && !inst->ignore_gpu_occlusion_culling) ? SceneState::CULL_ELEMENT_FLAG_CULLABLE : 0u;
 		}
 	}
 

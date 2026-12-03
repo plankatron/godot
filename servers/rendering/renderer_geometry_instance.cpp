@@ -109,6 +109,10 @@ void RenderGeometryInstanceBase::set_rt_blas_update(RSE::RTBlasUpdate p_update) 
 	rt_blas_update = p_update;
 }
 
+void RenderGeometryInstanceBase::set_ignore_gpu_occlusion_culling(bool p_ignore) {
+	ignore_gpu_occlusion_culling = p_ignore;
+}
+
 void RenderGeometryInstanceBase::set_fade_range(bool p_enable_near, float p_near_begin, float p_near_end, bool p_enable_far, float p_far_begin, float p_far_end) {
 	fade_near = p_enable_near;
 	fade_near_begin = p_near_begin;

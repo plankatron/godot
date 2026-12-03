@@ -781,6 +781,7 @@ void RendererSceneCull::instance_set_base(RID p_instance, RID p_base) {
 				geom->geometry_instance->set_instance_shader_uniforms_offset(instance->instance_uniforms.location());
 				_geometry_instance_set_shadow_casting(geom->geometry_instance, instance);
 				geom->geometry_instance->set_rt_blas_update(instance->rt_blas_update);
+				geom->geometry_instance->set_ignore_gpu_occlusion_culling(instance->ignore_occlusion_culling || instance->ignore_all_culling);
 				if (instance->lightmap_sh.size() == 9) {
 					geom->geometry_instance->set_lightmap_capture(instance->lightmap_sh.ptr());
 				}
@@ -1222,6 +1223,9 @@ void RendererSceneCull::instance_set_ignore_culling(RID p_instance, bool p_enabl
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 	instance->ignore_all_culling = p_enabled;
+	if (instance->base_data && ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+		static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance->set_ignore_gpu_occlusion_culling(instance->ignore_occlusion_culling || instance->ignore_all_culling);
+	}
 
 	if (instance->scenario && instance->array_index >= 0) {
 		InstanceData &idata = instance->scenario->instance_data[instance->array_index];
@@ -1367,6 +1371,9 @@ void RendererSceneCull::instance_geometry_set_flag(RID p_instance, RSE::Instance
 		} break;
 		case RSE::INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING: {
 			instance->ignore_occlusion_culling = p_enabled;
+			if (instance->base_data && ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
+				static_cast<InstanceGeometryData *>(instance->base_data)->geometry_instance->set_ignore_gpu_occlusion_culling(instance->ignore_occlusion_culling || instance->ignore_all_culling);
+			}
 
 			if (instance->scenario && instance->array_index >= 0) {
 				InstanceData &idata = instance->scenario->instance_data[instance->array_index];

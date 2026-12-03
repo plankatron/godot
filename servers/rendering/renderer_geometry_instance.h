@@ -81,6 +81,9 @@ public:
 	virtual void set_rt_shadows_only(bool p_shadows_only) {}
 	virtual void set_rt_self_shadowing(bool p_self_shadowing) {}
 	virtual void set_rt_blas_update(RSE::RTBlasUpdate p_update) {}
+	// hyper-games #259: true keeps the instance out of GPU occlusion culling
+	// (INSTANCE_FLAG_IGNORE_OCCLUSION_CULLING or instance_set_ignore_culling).
+	virtual void set_ignore_gpu_occlusion_culling(bool p_ignore) {}
 };
 
 // Base implementation of RenderGeometryInstance shared by internal renderers.
@@ -109,6 +112,7 @@ public:
 	bool rt_shadows_only = false; // cast_shadows == SHADOW_CASTING_SETTING_SHADOWS_ONLY.
 	bool rt_self_shadowing = false; // cast_shadows == SHADOW_CASTING_SETTING_SELF_SHADOWING.
 	RSE::RTBlasUpdate rt_blas_update = RSE::RT_BLAS_UPDATE_AUTO; // AUTO follows the shader's rt_blas render mode.
+	bool ignore_gpu_occlusion_culling = false; // hyper-games #259: never culled by the GPU occlusion pass.
 
 	bool fade_near = false;
 	float fade_near_begin = 0;
@@ -163,6 +167,7 @@ public:
 	virtual void set_rt_shadows_only(bool p_shadows_only) override;
 	virtual void set_rt_self_shadowing(bool p_self_shadowing) override;
 	virtual void set_rt_blas_update(RSE::RTBlasUpdate p_update) override;
+	virtual void set_ignore_gpu_occlusion_culling(bool p_ignore) override;
 
 	virtual void reset_motion_vectors() override;
 
