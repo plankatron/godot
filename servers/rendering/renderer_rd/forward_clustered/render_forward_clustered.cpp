@@ -5742,7 +5742,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/gpu_culling/hzb_debug_mip", PROPERTY_HINT_RANGE, "-1,15,1"), -1);
 	// hyper-games #259 S3: two-pass occlusion culling of eligible opaque draws (camera only; implies the
 	// indirect draws and the HZB). occlusion_stats prints tested/culled counts (stalls; debug only).
-	GLOBAL_DEF("rendering/gpu_culling/occlusion", false);
+	// Default ON (user 12-03: "Flip on so we can test with mountain + caves"; "We don't opt out of better
+	// performance"): no player switch, this developer setting and the per-object opt-out stay.
+	GLOBAL_DEF("rendering/gpu_culling/occlusion", true);
 	GLOBAL_DEF("rendering/gpu_culling/occlusion_stats", false);
 	// S4b: skip the cull while the last test found nothing hidden (re-tests every 8 frames). Off = test every frame.
 	GLOBAL_DEF("rendering/gpu_culling/occlusion_skip_idle", true);
