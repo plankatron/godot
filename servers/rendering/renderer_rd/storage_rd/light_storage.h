@@ -158,7 +158,11 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		// hyper-games #261: the shadow opacity of a light that casts shadows, whether or not it got a
+		// shadow atlas slot (shadow_opacity is 0 without one). Read by the ray-traced shadows of the
+		// many-lights shade pass, which need no atlas.
+		float rt_shadow_opacity;
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;

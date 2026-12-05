@@ -1166,6 +1166,7 @@ public:
 
 		// Raytracing: wider AABB cull volume for TLAS and light gathering.
 		bool rt_enabled = false;
+		bool rt_gather = false; // rt_enabled, or a raster view that wants the RT lists (raster_wants_rt_instances)
 		AABB rt_aabb;
 		bool raster_list_used = true;
 	} cull;

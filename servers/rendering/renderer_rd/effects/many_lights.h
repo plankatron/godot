@@ -84,6 +84,12 @@ private:
 	RID shade_shader_version;
 	RID shade_pipeline;
 
+	// The USE_RAY_QUERY_SHADOWS build of the shade shader, in its own ShaderRD (like RTFogShadows) so a
+	// device or driver that fails it cannot take the atlas build down. Only on SUPPORTS_RAY_QUERY.
+	ManyLightsShadeShaderRD shade_rq_shader;
+	RID shade_rq_shader_version;
+	RID shade_rq_pipeline;
+
 	struct TemporalPushConstant {
 		float reproject[16];
 		float inv_projection_w[4];
@@ -113,7 +119,13 @@ public:
 	// diffuse (rgb, view z in a), specular f0 part, specular f90 part. p_shadow_atlas is the depth
 	// texture of the positional shadow atlas (or a default depth texture), p_shadow_sampler the
 	// scene shader's comparison sampler.
-	void shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90, RID p_direction);
+	// p_rq_set / p_rq_bindless_set: sets 1 and 2 of get_ray_query_shade_shader() (TLAS, geometry and
+	// material tables, params; bindless textures). Both valid = ray-traced shadows, else the atlas tap.
+	void shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90, RID p_direction, RID p_rq_set = RID(), RID p_rq_bindless_set = RID());
+
+	// The ray-query build of the shade shader, or a null RID when the device has no ray queries or it
+	// failed to compile.
+	RID get_ray_query_shade_shader() { return shade_rq_pipeline.is_valid() ? shade_rq_shader.version_get_shader(shade_rq_shader_version, 0) : RID(); }
 
 	// M2: accumulate this frame's shade() output (p_current[4]: diffuse, spec f0, spec f90,
 	// direction) with last frame's accumulation (p_history[4], ignored when p_reset) into p_out[4]. Projections WITHOUT depth correction.

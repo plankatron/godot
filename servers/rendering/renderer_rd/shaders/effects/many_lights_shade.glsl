@@ -1,6 +1,6 @@
 #[compute]
 
-#version 450
+#version 460
 
 #VERSION_DEFINES
 
@@ -18,6 +18,12 @@
 // energy compensation): light_compute()'s F = f0 + (f90 - f0) * Fc, split exactly.
 // Not covered (yet): light projectors, transmittance, rim, clearcoat, anisotropy, soft/penumbra
 // shadows (one hardware-PCF tap instead), per-instance light masks and lightmapped static lights.
+//
+// USE_RAY_QUERY_SHADOWS (user 2026-12-04, MegaLights' default): each picked light gets one shadow ray
+// through the scene TLAS (the path tracer's, built for the raster view by RenderForwardClusteredPT)
+// instead of the atlas tap: full detail up close, and every shadow-casting light is shadowed, not
+// only the ones that won an atlas slot. Same TLAS reader as the RT fog shadows
+// (volumetric_fog_ray_query_inc.glsl): alpha-scissor and transparent casters included.
 
 #define TILE_SIZE 128u
 #define STRATA 16u
@@ -57,6 +63,68 @@ layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D out_spe
 // the coherence k, 1 = one direction), w = dot(N, normalize(xyz)) with the normal shaded here.
 // The opaque pass rescales the diffuse by its own full-res N . L over this w.
 layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D out_direction;
+
+#ifdef USE_RAY_QUERY_SHADOWS
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "../raytracing/raytracing_inc.glsl"
+
+#include "../raytracing/raytracing_hit_inc.glsl"
+
+layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
+
+layout(set = 1, binding = 1, std430) readonly buffer GeometryBuffer {
+	GeometryData geometries[];
+};
+
+layout(set = 1, binding = 2, std430) readonly buffer MaterialBuffer {
+	MaterialData materials[];
+};
+
+#include "../raytracing/raytracing_entry_material_inc.glsl"
+
+layout(set = 1, binding = 3) uniform sampler SAMPLER_LINEAR_WITH_MIPMAPS_REPEAT;
+
+layout(set = 1, binding = 4, std140) uniform RayQueryParams {
+	mat4 view_to_world;
+	uint shadow_mask; // shadow-caster groups of the TLAS mask, without the SELF_SHADOWING group
+	uint pad0;
+	uint pad1;
+	uint pad2;
+}
+rq_params;
+
+// BindlessBlock::TEXTURE_KIND_2D; the typed tables at bindings 0-3 are not used here.
+layout(set = 2, binding = 4) uniform texture2D bindless_textures[];
+
+#include "../raytracing/raytracing_shadow_query_inc.glsl"
+
+#define RQ_ALPHA_LOD 2.0
+
+// Visibility of the light at view-space to_light (length light_length) from vertex: one ray,
+// from just off the surface (normal offset grows with distance, like a depth bias) to just short
+// of the light.
+float ray_shadow(LightData l, vec3 vertex, vec3 normal, vec3 L, float light_length, inout uint rng) {
+	if (l.rt_shadow_opacity <= 0.001) {
+		return 1.0;
+	}
+	float offset = max(0.01, 0.002 * length(vertex));
+	vec3 o = vertex + normal * offset;
+	vec3 origin = (rq_params.view_to_world * vec4(o, 1.0)).xyz;
+	vec3 direction = normalize(mat3(rq_params.view_to_world) * L);
+	float t_max = max(light_length - offset - 0.02, 0.0);
+	if (t_max <= 0.001) {
+		return 1.0;
+	}
+	vec3 t = ray_query_shadow_transmittance(origin, direction, 0.001, t_max, rq_params.shadow_mask, RQ_ALPHA_LOD, rng);
+	return mix(1.0, dot(t, vec3(0.2126, 0.7152, 0.0722)), l.rt_shadow_opacity);
+}
+#endif
 
 layout(push_constant, std430) uniform Params {
 	mat4 inv_projection;
@@ -240,7 +308,13 @@ void main() {
 			if (att <= 0.0 || NdotL <= 0.0) {
 				continue;
 			}
+#ifdef USE_RAY_QUERY_SHADOWS
+			// Own RNG stream: rand() is a pcg hash, the picks above use xorshift on rng.
+			uint srng = rng ^ 0x68E31DA4u;
+			att *= ray_shadow(l, vertex, N, L, light_length, srng);
+#else
 			att *= is_spot ? spot_shadow(l, vertex, N, L, light_length) : omni_shadow(l, vertex, N);
+#endif
 			if (att <= 0.0) {
 				continue;
 			}

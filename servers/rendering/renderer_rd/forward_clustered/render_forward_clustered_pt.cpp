@@ -94,6 +94,7 @@
 #include "render_forward_clustered_pt.h"
 
 #include "core/config/project_settings.h"
+#include "servers/rendering/renderer_rd/bindless_block.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_raytracing.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -669,6 +670,15 @@ bool RenderForwardClusteredPT::pathtracing_is_used(RID p_env, RID p_viewport) co
 			RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE);
 }
 
+// hyper-games #261: the half-res many-lights path with ray-traced shadows traces the raster view's
+// own TLAS, so the cull must gather the RT instance lists for it (_many_lights_ray_shadows_prepare).
+bool RenderForwardClusteredPT::raster_wants_rt_instances(RID p_env, RID p_viewport) const {
+	return GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res") &&
+			GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows") &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY);
+}
+
 // A zero transparency budget falls back to the raster alpha overlay.
 bool RenderForwardClusteredPT::pathtracing_uses_raster_list() const {
 	return GLOBAL_GET_CACHED(int, "rendering/pathtracing/max_transparency_layers") <= 0;
@@ -962,12 +972,108 @@ void RenderForwardClusteredPT::_render_buffers_debug_draw(const RenderDataRD *p_
 	}
 }
 
+// hyper-games #261 M2: the raster view's TLAS for the many-lights shade pass's shadow rays.
+//
+// The same build the path tracer does (captures, then one build batch), recorded right before the
+// shade dispatch instead of early in the frame, so nothing overlaps it: phase 1 + 2 here, the
+// barrier before the readers, the shade (the only reader), and the barrier after it in _finish()
+// (see "Path tracer synchronization" at the top of this file). The set layout is the RT fog
+// shadows' (render_raytracing_fog_shadows.cpp), minus its fog parameters.
+bool RenderForwardClusteredPT::_many_lights_ray_shadows_prepare(RenderDataRD *p_render_data, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, RID &r_set, RID &r_bindless_set) {
+	if (p_render_data->reflection_probe.is_valid() || many_lights == nullptr) {
+		return false;
+	}
+	if (!RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) || !RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		return false;
+	}
+	const RID shader = many_lights->get_ray_query_shade_shader();
+	if (shader.is_null() || !_setup_rt() || !raytracing->get_shader()) {
+		return false;
+	}
+	BindlessBlock *bindless_block = raytracing->get_bindless_block();
+	if (!bindless_block || !bindless_block->is_initialized()) {
+		return false;
+	}
+
+	RENDER_TIMESTAMP("Many Lights TLAS");
+	RD::get_singleton()->draw_command_begin_label("Many Lights TLAS");
+	const RID env = p_render_data->environment;
+	const bool fog_enabled = env.is_valid() && environment_get_fog_enabled(env);
+	const bool volumetric_fog_enabled = env.is_valid() && environment_get_volumetric_fog_enabled(env);
+	const uint32_t rt_flags = SceneShaderRaytracing::compute_rt_flags(env, fog_enabled, volumetric_fog_enabled);
+	_record_rt_captures(p_render_data, rt_flags, p_samplers, p_uniform_buffer_index);
+	RTViewportState *state = raytracing->build_tlas(p_render_data, rt_flags, rt_capture_requests);
+	RD::get_singleton()->draw_command_end_label();
+	if (!state || state->tlas.is_null()) {
+		return false;
+	}
+	// The shade reads what the (untracked) batch built.
+	RD::get_singleton()->untracked_barrier();
+
+	if (ml_rq_ubo.is_null()) {
+		ml_rq_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(ManyLightsRQParams));
+		RD::get_singleton()->set_resource_name(ml_rq_ubo, "Many Lights RQ UBO");
+	}
+	ManyLightsRQParams params = {};
+	RendererRD::MaterialStorage::store_transform(p_render_data->scene_data->cam_transform, params.view_to_world);
+	params.shadow_mask = RT_SHADOW_GROUPS_MASK & ~uint32_t(state->shadow_groups.self_shadow_bit);
+	RD::get_singleton()->buffer_update(ml_rq_ubo, 0, sizeof(ManyLightsRQParams), &params);
+
+	const bool bindless_valid = ml_rq_bindless_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(ml_rq_bindless_set);
+	if (!bindless_valid || ml_rq_bindless_version != bindless_block->get_version() || ml_rq_bindless_shader != shader) {
+		if (bindless_valid) {
+			RD::get_singleton()->free_rid(ml_rq_bindless_set);
+		}
+		ml_rq_bindless_set = bindless_block->create_uniform_set(shader, 2);
+		ml_rq_bindless_version = bindless_block->get_version();
+		ml_rq_bindless_shader = shader;
+	}
+	if (ml_rq_bindless_set.is_null()) {
+		return false;
+	}
+
+	if (ml_rq_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(ml_rq_set)) {
+		RD::get_singleton()->free_rid(ml_rq_set);
+	}
+	const RID default_buffer = RendererRD::MeshStorage::get_singleton()->get_default_rd_storage_buffer();
+	const RID material_buffer = raytracing->get_material_buffer();
+	Vector<RD::Uniform> uniforms;
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, state->tlas));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, state->geometry_buffer.is_valid() ? state->geometry_buffer : default_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, material_buffer.is_valid() ? material_buffer : default_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_ENABLED)));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, ml_rq_ubo));
+	ml_rq_set = RD::get_singleton()->uniform_set_create(uniforms, shader, 1, true);
+	if (ml_rq_set.is_null()) {
+		RD::get_singleton()->untracked_barrier();
+		return false;
+	}
+
+	r_set = ml_rq_set;
+	r_bindless_set = ml_rq_bindless_set;
+	return true;
+}
+
+void RenderForwardClusteredPT::_many_lights_ray_shadows_finish() {
+	// Later captures, merges, particles and mesh updates rewrite buffers the shade read through device addresses.
+	RD::get_singleton()->untracked_barrier();
+}
+
 RenderForwardClusteredPT::RenderForwardClusteredPT() {
 }
 
 RenderForwardClusteredPT::~RenderForwardClusteredPT() {
 	if (rt_capture_framebuffer.is_valid()) {
 		RD::get_singleton()->free_rid(rt_capture_framebuffer);
+	}
+	if (ml_rq_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(ml_rq_set)) {
+		RD::get_singleton()->free_rid(ml_rq_set);
+	}
+	if (ml_rq_bindless_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(ml_rq_bindless_set)) {
+		RD::get_singleton()->free_rid(ml_rq_bindless_set);
+	}
+	if (ml_rq_ubo.is_valid()) {
+		RD::get_singleton()->free_rid(ml_rq_ubo);
 	}
 	if (fog_shadows) {
 		memdelete(fog_shadows);
