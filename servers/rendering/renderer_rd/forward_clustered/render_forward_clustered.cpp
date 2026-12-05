@@ -67,6 +67,40 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_specular()
 	}
 }
 
+bool RenderForwardClustered::_many_lights_half_res_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+	return many_lights != nullptr && p_render_buffers.is_valid() && p_render_buffers->get_view_count() == 1 && p_render_buffers->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res");
+}
+
+void RenderForwardClustered::RenderBufferDataForwardClustered::free_many_lights_half_res() {
+	RID *textures[3] = { &many_lights_diffuse, &many_lights_spec_f0, &many_lights_spec_f90 };
+	for (RID *t : textures) {
+		if (t->is_valid()) {
+			RD::get_singleton()->free_rid(*t);
+			*t = RID();
+		}
+	}
+	many_lights_half_size = Size2i();
+}
+
+void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_many_lights_half_res(const Size2i &p_half_size) {
+	if (many_lights_diffuse.is_valid() && many_lights_half_size == p_half_size) {
+		return;
+	}
+	free_many_lights_half_res();
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf.width = p_half_size.width;
+	tf.height = p_half_size.height;
+	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	many_lights_diffuse = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	RD::get_singleton()->set_resource_name(many_lights_diffuse, "Many Lights Diffuse");
+	many_lights_spec_f0 = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	RD::get_singleton()->set_resource_name(many_lights_spec_f0, "Many Lights Spec F0");
+	many_lights_spec_f90 = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	RD::get_singleton()->set_resource_name(many_lights_spec_f90, "Many Lights Spec F90");
+	many_lights_half_size = p_half_size;
+}
+
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_normal_roughness_texture() {
 	ERR_FAIL_NULL(render_buffers);
 
@@ -191,6 +225,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		many_lights_candidates = RID();
 		many_lights_candidates_size = 0;
 	}
+	free_many_lights_half_res();
 
 	if (fsr2_context) {
 		memdelete(fsr2_context);
@@ -2518,6 +2553,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
+		// hyper-games #261 M2: the half-res lighting reads the pre-pass normal + roughness.
+		if (depth_pass_mode == PASS_MODE_DEPTH && _many_lights_half_res_wanted(rb)) {
+			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
+		}
 
 		switch (depth_pass_mode) {
 			case PASS_MODE_DEPTH: {
@@ -2813,7 +2852,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// pass uses them (the scene UBO flag is cleared again before the transparent pass, whose surfaces
 	// are not in the pre-pass depth range of the tiles).
 	bool many_lights_active = false;
-	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights")) {
+	bool many_lights_half_res_active = false;
+	const bool many_lights_half_res = !is_reflection_probe && _many_lights_half_res_wanted(rb) && rb_data.is_valid() && rb_data->has_normal_roughness() && depth_pass_mode != PASS_MODE_DEPTH;
+	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (many_lights_half_res || GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights"))) {
 		RendererRD::LightStorage *ml_light_storage = RendererRD::LightStorage::get_singleton();
 		const Size2i ml_size = rb->get_internal_size();
 		const uint32_t ml_bytes = RendererRD::ManyLights::buffer_size(ml_size);
@@ -2827,8 +2868,27 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RENDER_TIMESTAMP("Many Lights Candidates");
 		many_lights->build_candidates(rb->get_depth_texture(0), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_omni_light_count(), ml_light_storage->get_spot_light_buffer(), ml_light_storage->get_spot_light_count(), p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, rb_data->many_lights_candidates);
 		many_lights_active = true;
+
+		if (many_lights_half_res) {
+			// hyper-games #261 M2: shade the candidates at half resolution (after _pre_opaque_render, so
+			// the positional shadow atlas is rendered). The opaque pass then only reads the result.
+			const Size2i ml_half = RendererRD::ManyLights::half_size(ml_size);
+			rb_data->ensure_many_lights_half_res(ml_half);
+			RID ml_atlas;
+			if (p_render_data->shadow_atlas.is_valid()) {
+				ml_atlas = RendererRD::LightStorage::get_singleton()->shadow_atlas_get_texture(p_render_data->shadow_atlas);
+			}
+			if (!ml_atlas.is_valid()) {
+				ml_atlas = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
+			}
+			const uint32_t ml_samples = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_samples"), 1, 16));
+			RENDER_TIMESTAMP("Many Lights Shade");
+			many_lights->shade(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_spot_light_buffer(), rb_data->many_lights_candidates, ml_atlas, scene_shader.shadow_sampler, p_render_data->scene_data->shadow_atlas_pixel_size, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, ml_samples, rb_data->many_lights_diffuse, rb_data->many_lights_spec_f0, rb_data->many_lights_spec_f90);
+			many_lights_half_res_active = true;
+		}
 	}
-	p_render_data->scene_data->many_lights = many_lights_active;
+	p_render_data->scene_data->many_lights = many_lights_active && !many_lights_half_res_active;
+	p_render_data->scene_data->many_lights_half_res = many_lights_half_res_active;
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
 
@@ -3058,6 +3118,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
 	p_render_data->scene_data->many_lights = false; // hyper-games #261: opaque pass only
+	p_render_data->scene_data->many_lights_half_res = false;
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
@@ -4354,6 +4415,23 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		RID candidates = (rb_data.is_valid() && rb_data->many_lights_candidates.is_valid()) ? rb_data->many_lights_candidates : many_lights_default_buffer;
 		u.append_id(candidates);
 		uniforms.push_back(u);
+	}
+	{
+		// hyper-games #261 M2: this viewport's half-res lighting, or black.
+		RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		const bool ml_valid = rb_data.is_valid() && rb_data->many_lights_diffuse.is_valid();
+		const RID ml_textures[3] = {
+			ml_valid ? rb_data->many_lights_diffuse : black,
+			ml_valid ? rb_data->many_lights_spec_f0 : black,
+			ml_valid ? rb_data->many_lights_spec_f90 : black,
+		};
+		for (uint32_t i = 0; i < 3; i++) {
+			RD::Uniform u;
+			u.binding = 40 + i;
+			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+			u.append_id(ml_textures[i]);
+			uniforms.push_back(u);
+		}
 	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	{
@@ -5790,6 +5868,11 @@ RenderForwardClustered::RenderForwardClustered() {
 	// hyper-games #261 M1: stochastic omni + spot lights in the opaque pass (big-tile candidates,
 	// 2 picks per pixel, TAA denoise). Needs the depth pre-pass; camera views only. Experimental.
 	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights", false);
+	// hyper-games #261 M2 (MegaLights shape): shade the stochastic omni + spot lights at half
+	// resolution, demodulated, and let the opaque pass only read them. Needs the depth pre-pass,
+	// no MSAA, camera views only. Implies the candidates of stochastic_lights. Experimental.
+	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_half_res", false);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_samples", PROPERTY_HINT_RANGE, "1,16,1"), 4);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */

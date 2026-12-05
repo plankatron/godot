@@ -539,6 +539,12 @@ layout(set = 1, binding = 39, std430) restrict readonly buffer ManyLightsCandida
 }
 many_lights_candidates;
 
+// hyper-games #261 M2: half-res demodulated omni + spot lighting (many_lights_shade.glsl):
+// diffuse (rgb, view-space z in a; 0 = sky), and the specular split into its f0 and f90 parts.
+layout(set = 1, binding = 40) uniform texture2D many_lights_diffuse;
+layout(set = 1, binding = 41) uniform texture2D many_lights_spec_f0;
+layout(set = 1, binding = 42) uniform texture2D many_lights_spec_f90;
+
 // Same curve as get_omni_attenuation(), in float: the half version overflows near the light
 // (pow(0.0001, -2) = 1e8 > 65504) and would turn the pick weights into inf / NaN.
 float many_lights_falloff(float distance, float inv_radius, float decay) {

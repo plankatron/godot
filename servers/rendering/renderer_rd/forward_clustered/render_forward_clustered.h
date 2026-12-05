@@ -142,6 +142,13 @@ public:
 		// hyper-games #261 M1: this viewport's big-tile light candidates (RendererRD::ManyLights).
 		RID many_lights_candidates;
 		uint32_t many_lights_candidates_size = 0;
+		// hyper-games #261 M2: half-res demodulated lighting (ManyLights::shade()), RGBA16F.
+		RID many_lights_diffuse;
+		RID many_lights_spec_f0;
+		RID many_lights_spec_f90;
+		Size2i many_lights_half_size;
+		void free_many_lights_half_res();
+		void ensure_many_lights_half_res(const Size2i &p_half_size);
 
 		void ensure_specular();
 		bool has_specular() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }
@@ -900,6 +907,9 @@ protected:
 	RendererRD::HZB *hzb = nullptr; // hyper-games #259 S2
 	RendererRD::ManyLights *many_lights = nullptr; // hyper-games #261 M1
 	RID many_lights_default_buffer; // bound at set 1 binding 39 when a viewport has no candidates
+	// hyper-games #261 M2: rendering/lights_and_shadows/stochastic_lights_half_res is on and this
+	// viewport can use it (one view, no MSAA).
+	bool _many_lights_half_res_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 	RendererRD::GPUOcclusionCull *gpu_cull = nullptr; // hyper-games #259 S3
 	uint64_t gpu_cull_stats_frame = 0;
 	// hyper-games #259 S4b: when the last test found nothing hidden, skip the cull (early, HZB, late) and

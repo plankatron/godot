@@ -41,11 +41,16 @@ ManyLights::ManyLights() {
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
+
+	shade_shader.initialize(modes);
+	shade_shader_version = shade_shader.version_create();
+	shade_pipeline = RD::get_singleton()->compute_pipeline_create(shade_shader.version_get_shader(shade_shader_version, 0));
 }
 
 ManyLights::~ManyLights() {
 	// The pipeline is owned by the shader version.
 	shader.version_free(shader_version);
+	shade_shader.version_free(shade_shader_version);
 }
 
 Size2i ManyLights::tile_count(const Size2i &p_screen_size) {
@@ -98,6 +103,57 @@ void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_omni, u_spot, u_out), 0);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
 	RD::get_singleton()->compute_list_dispatch(compute_list, tiles.width, tiles.height, 1);
+	RD::get_singleton()->compute_list_end();
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+	ERR_FAIL_COND(p_depth.is_null() || p_normal_roughness.is_null() || p_candidates.is_null() || p_shadow_atlas.is_null() || p_shadow_sampler.is_null());
+	ERR_FAIL_COND(p_diffuse.is_null() || p_spec_f0.is_null() || p_spec_f90.is_null());
+
+	RID shader_rid = shade_shader.version_get_shader(shade_shader_version, 0);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_depth }));
+	RD::Uniform u_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_normal_roughness }));
+	RD::Uniform u_omni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_omni_lights);
+	RD::Uniform u_spot(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_spot_lights);
+	RD::Uniform u_candidates(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_candidates);
+	RD::Uniform u_shadow(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ p_shadow_sampler, p_shadow_atlas }));
+	RD::Uniform u_diffuse(RD::UNIFORM_TYPE_IMAGE, 6, p_diffuse);
+	RD::Uniform u_spec_f0(RD::UNIFORM_TYPE_IMAGE, 7, p_spec_f0);
+	RD::Uniform u_spec_f90(RD::UNIFORM_TYPE_IMAGE, 8, p_spec_f90);
+
+	Projection correction;
+	correction.set_depth_correction(true);
+	const Projection inv_projection = (correction * p_projection).inverse();
+
+	const Size2i half = half_size(p_screen_size);
+
+	ShadePushConstant push_constant = {};
+	MaterialStorage::store_camera(inv_projection, push_constant.inv_projection);
+	push_constant.screen_size[0] = p_screen_size.width;
+	push_constant.screen_size[1] = p_screen_size.height;
+	push_constant.half_size[0] = half.width;
+	push_constant.half_size[1] = half.height;
+	push_constant.tiles_x = tile_count(p_screen_size).width;
+	push_constant.frame = p_frame;
+	push_constant.samples = MAX(1u, p_samples);
+	push_constant.shadow_atlas_pixel_size[0] = p_shadow_atlas_pixel_size.x;
+	push_constant.shadow_atlas_pixel_size[1] = p_shadow_atlas_pixel_size.y;
+
+	RD::get_singleton()->draw_command_begin_label("Many Lights Shade");
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, shade_pipeline);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_normal, u_omni, u_spot, u_candidates, u_shadow, u_diffuse, u_spec_f0, u_spec_f90), 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(ShadePushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, half.width, half.height, 1);
 	RD::get_singleton()->compute_list_end();
 	RD::get_singleton()->draw_command_end_label();
 }
