@@ -678,6 +678,18 @@ bool RenderForwardClusteredPT::raster_wants_rt_instances(RID p_env, RID p_viewpo
 	if (p_viewport.is_valid() && RSG::viewport->viewport_get_msaa_3d(p_viewport) != RSE::VIEWPORT_MSAA_DISABLED) {
 		return false;
 	}
+	// Readers: the many-lights lamp shadows, and the ray-traced sun (directional_shadow/ray_traced).
+	const bool sun = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced") &&
+			GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/enabled") &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) &&
+			RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY);
+	return sun || raster_ray_traces_lamp_shadows(p_env, p_viewport);
+}
+
+bool RenderForwardClusteredPT::raster_ray_traces_lamp_shadows(RID p_env, RID p_viewport) const {
+	if (p_viewport.is_valid() && RSG::viewport->viewport_get_msaa_3d(p_viewport) != RSE::VIEWPORT_MSAA_DISABLED) {
+		return false;
+	}
 	return GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res") &&
 			GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows") &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) &&

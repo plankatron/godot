@@ -2419,6 +2419,18 @@ void fragment_shader(in SceneData scene_data) {
 		if (shadowmask_mode != LIGHTMAP_SHADOWMASK_MODE_ONLY) {
 #endif // USE_LIGHTMAP
 
+			// hyper-games #261: which directional light the ray-traced sun mask belongs to: the first one
+			// with a shadow (LightStorage::get_first_shadowed_directional, the one the mask traced).
+			uint rt_sun_index = 0xFFFFFFFFu;
+			if (bool(scene_data.flags & SCENE_DATA_FLAGS_RT_SUN_SHADOW)) {
+				for (uint j = 0; j < scene_data.directional_light_count; j++) {
+					if (directional_lights.data[j].shadow_opacity > 0.001) {
+						rt_sun_index = j;
+						break;
+					}
+				}
+			}
+
 #ifdef USE_VERTEX_LIGHTING
 			// Only process the first light's shadow for vertex lighting.
 			for (uint i = 0; i < 1; i++) {
@@ -2439,7 +2451,12 @@ void fragment_shader(in SceneData scene_data) {
 
 				float shadow = 1.0;
 
-				if (directional_lights.data[i].shadow_opacity > 0.001) {
+				// hyper-games #261: the opaque pass's ray-traced sun. The first shadowed directional
+				// light reads its visibility from the mask (rt_sun_shadow.glsl) instead of the cascades;
+				// the transparent pass (flag cleared) keeps the cascades.
+				if (i == rt_sun_index) {
+					shadow = texelFetch(sampler2D(rt_sun_visibility, SAMPLER_NEAREST_CLAMP), ivec2(gl_FragCoord.xy), 0).r;
+				} else if (directional_lights.data[i].shadow_opacity > 0.001) {
 					float depth_z = -vertex.z;
 					vec3 light_dir = directional_lights.data[i].direction;
 					vec3 base_normal_bias = geo_normal * (1.0 - max(0.0, dot(light_dir, -geo_normal)));

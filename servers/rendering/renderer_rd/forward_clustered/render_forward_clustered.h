@@ -155,6 +155,12 @@ public:
 		void free_many_lights_half_res();
 		void ensure_many_lights_half_res(const Size2i &p_half_size);
 
+		// hyper-games #261 (user 2026-12-05): the ray-traced sun visibility, R16F at the internal size.
+		RID rt_sun_visibility;
+		Size2i rt_sun_size;
+		void free_rt_sun();
+		void ensure_rt_sun(const Size2i &p_size);
+
 		void ensure_specular();
 		bool has_specular() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }
 		RID get_specular() const { return render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }
@@ -915,6 +921,9 @@ protected:
 	// hyper-games #261 M2: rendering/lights_and_shadows/stochastic_lights_half_res is on and this
 	// viewport can use it (one view, no MSAA).
 	bool _many_lights_half_res_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+	// hyper-games #261: rendering/lights_and_shadows/directional_shadow/ray_traced for this view (one
+	// view, MSAA off, ray queries, sun shadows on). Needs the depth + normal pre-pass.
+	bool _rt_sun_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
 	RendererRD::GPUOcclusionCull *gpu_cull = nullptr; // hyper-games #259 S3
 	uint64_t gpu_cull_stats_frame = 0;
 	// hyper-games #259 S4b: when the last test found nothing hidden, skip the cull (early, HZB, late) and

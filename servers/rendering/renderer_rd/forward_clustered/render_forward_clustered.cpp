@@ -85,6 +85,35 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_many_lights_
 	many_lights_history_valid = false;
 }
 
+bool RenderForwardClustered::_rt_sun_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
+	return many_lights != nullptr && many_lights->has_ray_traced_sun() && p_render_buffers.is_valid() && p_render_buffers->get_view_count() == 1 && p_render_buffers->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED &&
+			GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/ray_traced") &&
+			GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/enabled");
+}
+
+void RenderForwardClustered::RenderBufferDataForwardClustered::free_rt_sun() {
+	if (rt_sun_visibility.is_valid()) {
+		RD::get_singleton()->free_rid(rt_sun_visibility);
+		rt_sun_visibility = RID();
+	}
+	rt_sun_size = Size2i();
+}
+
+void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_rt_sun(const Size2i &p_size) {
+	if (rt_sun_visibility.is_valid() && rt_sun_size == p_size) {
+		return;
+	}
+	free_rt_sun();
+	RD::TextureFormat tf;
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	tf.width = p_size.width;
+	tf.height = p_size.height;
+	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	rt_sun_visibility = RD::get_singleton()->texture_create(tf, RD::TextureView());
+	RD::get_singleton()->set_resource_name(rt_sun_visibility, "Ray Traced Sun Visibility");
+	rt_sun_size = p_size;
+}
+
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_many_lights_half_res(const Size2i &p_half_size) {
 	if (many_lights_raw[0].is_valid() && many_lights_half_size == p_half_size) {
 		return;
@@ -233,6 +262,7 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		many_lights_candidates_size = 0;
 	}
 	free_many_lights_half_res();
+	free_rt_sun();
 
 	if (fsr2_context) {
 		memdelete(fsr2_context);
@@ -2561,7 +2591,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 		// hyper-games #261 M2: the half-res lighting reads the pre-pass normal + roughness.
-		if (depth_pass_mode == PASS_MODE_DEPTH && _many_lights_half_res_wanted(rb)) {
+		if (depth_pass_mode == PASS_MODE_DEPTH && (_many_lights_half_res_wanted(rb) || _rt_sun_wanted(rb))) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -2861,6 +2891,36 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool many_lights_active = false;
 	bool many_lights_half_res_active = false;
 	const bool many_lights_half_res = !is_reflection_probe && _many_lights_half_res_wanted(rb) && rb_data.is_valid() && rb_data->has_normal_roughness() && depth_pass_mode != PASS_MODE_DEPTH;
+
+	// The scene TLAS for ray queries from the raster view, built at most ONCE per frame for the readers
+	// below (many-lights lamp shadows, the ray-traced sun); _many_lights_ray_shadows_finish() after them.
+	bool rq_tried = false;
+	bool rq_ready = false;
+	RID rq_set;
+	RID rq_bindless_set;
+	auto rq_prepare = [&]() -> bool {
+		if (!rq_tried) {
+			rq_tried = true;
+			rq_ready = _many_lights_ray_shadows_prepare(p_render_data, samplers, depth_prepass_uniform_buffer_index, rq_set, rq_bindless_set);
+		}
+		return rq_ready;
+	};
+
+	// hyper-games #261 (user 2026-12-05): ray-traced sun shadow mask, from the finished depth + normal
+	// pre-pass, for the opaque pass. The cascades are still drawn (transparent pass, fog, fallback).
+	bool rt_sun_active = false;
+	if (!is_reflection_probe && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && rb_data->has_normal_roughness() && depth_pass_mode != PASS_MODE_DEPTH && _rt_sun_wanted(rb)) {
+		Vector3 to_sun;
+		float tan_angle = 0.0;
+		if (RendererRD::LightStorage::get_singleton()->get_first_shadowed_directional(p_render_data->directional_light_count, to_sun, tan_angle) >= 0 && rq_prepare()) {
+			const Size2i sun_size = rb->get_internal_size();
+			rb_data->ensure_rt_sun(sun_size);
+			RENDER_TIMESTAMP("Ray Traced Sun Shadow");
+			// t_max: far enough for any caster in a map (the TLAS holds what the cull gathered).
+			many_lights->sun_shadow(rb->get_depth_texture(0), rb_data->get_normal_roughness(), sun_size, p_render_data->scene_data->cam_projection, to_sun.normalized(), tan_angle * 0.5, 10000.0, uint32_t(p_render_data->scene_data->frame_number), rb_data->rt_sun_visibility, rq_set, rq_bindless_set);
+			rt_sun_active = true;
+		}
+	}
 	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (many_lights_half_res || GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights"))) {
 		RendererRD::LightStorage *ml_light_storage = RendererRD::LightStorage::get_singleton();
 		const Size2i ml_size = rb->get_internal_size();
@@ -2889,15 +2949,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				ml_atlas = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
 			}
 			const uint32_t ml_samples = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_samples"), 1, 16));
-			RID ml_rq_set;
-			RID ml_rq_bindless_set;
-			const bool ml_rq = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows") &&
-					_many_lights_ray_shadows_prepare(p_render_data, samplers, depth_prepass_uniform_buffer_index, ml_rq_set, ml_rq_bindless_set);
+			const bool ml_rq = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows") && rq_prepare();
+			const RID ml_rq_set = ml_rq ? rq_set : RID();
+			const RID ml_rq_bindless_set = ml_rq ? rq_bindless_set : RID();
 			RENDER_TIMESTAMP("Many Lights Shade");
 			many_lights->shade(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_spot_light_buffer(), rb_data->many_lights_candidates, ml_atlas, scene_shader.shadow_sampler, p_render_data->scene_data->shadow_atlas_pixel_size, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, ml_samples, rb_data->many_lights_raw[0], rb_data->many_lights_raw[1], rb_data->many_lights_raw[2], rb_data->many_lights_raw[3], ml_rq_set, ml_rq_bindless_set);
-			if (ml_rq) {
-				_many_lights_ray_shadows_finish();
-			}
 
 			// Temporal accumulation into the other history buffer. History is dropped when this
 			// viewport skipped a frame (the feature was off, or it was not drawn).
@@ -2914,8 +2970,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			many_lights_half_res_active = true;
 		}
 	}
+	if (rq_ready) {
+		_many_lights_ray_shadows_finish();
+	}
 	p_render_data->scene_data->many_lights = many_lights_active && !many_lights_half_res_active;
 	p_render_data->scene_data->many_lights_half_res = many_lights_half_res_active;
+	p_render_data->scene_data->rt_sun_shadow = rt_sun_active;
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
 
@@ -3146,6 +3206,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	p_render_data->scene_data->many_lights = false; // hyper-games #261: opaque pass only
 	p_render_data->scene_data->many_lights_half_res = false;
+	p_render_data->scene_data->rt_sun_shadow = false;
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
@@ -4461,6 +4522,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 			u.append_id(ml_textures[i]);
 			uniforms.push_back(u);
 		}
+	}
+	{
+		// hyper-games #261: the ray-traced sun visibility, or white (only read under SCENE_DATA_FLAGS_RT_SUN_SHADOW).
+		RD::Uniform u;
+		u.binding = 44;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		const bool valid = rb_data.is_valid() && rb_data->rt_sun_visibility.is_valid();
+		u.append_id(valid ? rb_data->rt_sun_visibility : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE));
+		uniforms.push_back(u);
 	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	{
@@ -5910,6 +5980,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	// hyper-games #261: with the half-res path on, shadow the picked lights with one ray each through
 	// the scene TLAS (needs ray tracing; otherwise the positional shadow atlas, as before).
 	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows", true);
+	// hyper-games #261 (user 2026-12-05): the first shadowed sun's shadow from one ray per pixel through
+	// the scene TLAS instead of its cascades, in the opaque pass. Needs ray queries, one view, MSAA off.
+	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced", false);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */

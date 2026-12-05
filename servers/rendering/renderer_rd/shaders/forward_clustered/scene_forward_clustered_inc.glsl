@@ -547,6 +547,10 @@ layout(set = 1, binding = 42) uniform texture2D many_lights_spec_f90;
 // xyz = mean light direction (length = coherence), w = N . L with the normal the shade pass used.
 layout(set = 1, binding = 43) uniform texture2D many_lights_direction;
 
+// hyper-games #261 (user 2026-12-05): the ray-traced sun visibility (rt_sun_shadow.glsl) per pixel of
+// the opaque pass, for the first shadowed directional light; white when not traced this frame.
+layout(set = 1, binding = 44) uniform texture2D rt_sun_visibility;
+
 // Same curve as get_omni_attenuation(), in float: the half version overflows near the light
 // (pow(0.0001, -2) = 1e8 > 65504) and would turn the pick weights into inf / NaN.
 float many_lights_falloff(float distance, float inv_radius, float decay) {

@@ -268,6 +268,10 @@ public:
 	// hyper-games #261: a RASTER view that still wants the RT instance lists (and so a TLAS), for the
 	// many-lights ray-traced shadows. Unlike pathtracing_is_used() it changes nothing else in the cull.
 	virtual bool raster_wants_rt_instances(RID p_env, RID p_viewport) const { return false; }
+	// hyper-games #261: the raster view's LAMP (omni/spot) shadows come from ray queries, so the cull skips
+	// their atlas shadows. A subset of raster_wants_rt_instances (the ray-traced sun gathers too, but its
+	// lamps keep the atlas).
+	virtual bool raster_ray_traces_lamp_shadows(RID p_env, RID p_viewport) const { return false; }
 
 	// Adjustment
 	void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction);
