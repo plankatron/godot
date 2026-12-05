@@ -74,6 +74,11 @@ bool RenderForwardClustered::_many_lights_half_res_wanted(const Ref<RenderSceneB
 	if (many_lights == nullptr || !p_render_buffers.is_valid() || p_render_buffers->get_view_count() != 1 || p_render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED || !GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res")) {
 		return false;
 	}
+	return _view_has_lamp(p_render_data);
+}
+
+// An omni or spot light among the view's culled lights: what the many-lights paths shade.
+bool RenderForwardClustered::_view_has_lamp(const RenderDataRD *p_render_data) const {
 	if (!p_render_data || !p_render_data->lights) {
 		return false;
 	}
@@ -2917,7 +2922,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
 
-	// hyper-games #261 M1: big-tile light candidates from the finished pre-pass depth. Only the opaque
+	// hyper-games #261 M1: big-tile light candidates from the finished pre-pass depth. Only with a lamp
+	// in view: with none, the opaque pass's stochastic branch still cost +0.44 ms (Mountain chamber,
+	// +14..21 % GPU frame, in-run A/B), lighting nothing. Only the opaque
 	// pass uses them (the scene UBO flag is cleared again before the transparent pass, whose surfaces
 	// are not in the pre-pass depth range of the tiles).
 	bool many_lights_active = false;
@@ -2955,7 +2962,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rt_sun_active = true;
 		}
 	}
-	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (many_lights_half_res || GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights"))) {
+	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (many_lights_half_res || (GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights") && _view_has_lamp(p_render_data)))) {
 		RendererRD::LightStorage *ml_light_storage = RendererRD::LightStorage::get_singleton();
 		const Size2i ml_size = rb->get_internal_size();
 		const uint32_t ml_bytes = RendererRD::ManyLights::buffer_size(ml_size);
