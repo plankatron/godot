@@ -11,6 +11,12 @@
 // visibility (1 lit .. 0 shadowed) per pixel; the opaque pass reads it instead of the cascades.
 // The ray is jittered inside the sun's disc (softshadow_angle) per pixel and frame, so a sun with
 // an angular size gets a penumbra that TAA / DLSS resolve; with size 0 the shadow is hard.
+//
+// Ray resolution (user 2026-12-05, directional_shadow/ray_traced_resolution): with scale 2 or 4 the
+// trace runs one ray per 2x2 / 4x4 block, from one pixel of the block that changes every frame
+// (sample_pixel), into a low-res mask. MODE_UPSAMPLE then fills every full-res pixel from the 3x3
+// low-res samples around it, weighted by distance and by how close each sample's depth is to the
+// pixel's own (so a shadow does not bleed across a depth edge). TAA / DLSS smooth the rest.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_ray_query : require
@@ -22,8 +28,16 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D depth_buffer;
-layout(r16f, set = 0, binding = 2) uniform restrict writeonly image2D out_visibility;
+#ifdef MODE_UPSAMPLE
+layout(set = 0, binding = 1) uniform sampler2D lowres_visibility;
+#endif
+// Trace: the low-res mask (or the full-res one at scale 1). Upsample: the full-res mask.
+// r = visibility, g = the traced pixel's view distance (-z; SKY_Z for sky), so the upsample needs no
+// depth fetch + unprojection per sample. The opaque pass reads r.
+layout(rg16f, set = 0, binding = 2) uniform restrict writeonly image2D out_visibility;
+#define SKY_Z 65000.0
 
+#ifndef MODE_UPSAMPLE
 #include "../raytracing/raytracing_inc.glsl"
 
 #include "../raytracing/raytracing_hit_inc.glsl"
@@ -58,6 +72,7 @@ layout(set = 2, binding = 4) uniform texture2D bindless_textures[];
 #include "../raytracing/raytracing_shadow_query_inc.glsl"
 
 #define RQ_ALPHA_LOD 2.0
+#endif
 
 layout(push_constant, std430) uniform Params {
 	mat4 inv_projection;
@@ -65,6 +80,9 @@ layout(push_constant, std430) uniform Params {
 	ivec2 screen_size;
 	uint frame;
 	float t_max;
+	ivec2 lowres_size; // the trace's grid: ceil(screen_size / scale)
+	uint scale; // 1, 2 or 4
+	uint pad;
 }
 params;
 
@@ -97,14 +115,74 @@ vec3 depth_normal(ivec2 p, vec3 c) {
 	return dot(n, c) > 0.0 ? -n : n; // toward the camera (view space, camera at the origin)
 }
 
+// The full-res pixel low-res texel lp traces this frame: one of its scale x scale block, picked per
+// block and frame. Both modes compute it the same way, so the upsample knows where each sample is.
+ivec2 sample_pixel(ivec2 lp) {
+	if (params.scale <= 1u) {
+		return lp;
+	}
+	uint h = pcg(uint(lp.x) * 73856093u ^ uint(lp.y) * 19349663u ^ params.frame * 83492791u);
+	ivec2 o = ivec2(h % params.scale, (h / params.scale) % params.scale);
+	return min(lp * int(params.scale) + o, params.screen_size - 1);
+}
+
+#ifdef MODE_UPSAMPLE
+
 void main() {
 	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(p, params.screen_size))) {
 		return;
 	}
+	if (texelFetch(depth_buffer, p, 0).r <= 0.0) {
+		imageStore(out_visibility, p, vec4(1.0, SKY_Z, 0.0, 0.0));
+		return;
+	}
+	float zp = -view_pos(p).z;
+	// Depths within ~1 % (plus 2 cm) count as the same surface.
+	float tolerance = 0.01 * abs(zp) + 0.02;
+	ivec2 bl = p / int(params.scale);
+	float sum = 0.0;
+	float wsum = 0.0;
+	float best_dz = 1e30;
+	float best_vis = 1.0;
+	for (int dy = -1; dy <= 1; dy++) {
+		for (int dx = -1; dx <= 1; dx++) {
+			ivec2 lp = bl + ivec2(dx, dy);
+			if (any(lessThan(lp, ivec2(0))) || any(greaterThanEqual(lp, params.lowres_size))) {
+				continue;
+			}
+			vec2 vz = texelFetch(lowres_visibility, lp, 0).rg;
+			if (vz.y >= SKY_Z) {
+				continue; // a sky sample says nothing about a surface
+			}
+			ivec2 sp = sample_pixel(lp);
+			float vis = vz.x;
+			float dz = abs(vz.y - zp);
+			if (dz < best_dz) {
+				best_dz = dz;
+				best_vis = vis;
+			}
+			vec2 d = vec2(sp - p) / float(params.scale);
+			float w = exp(-dot(d, d)) * exp(-dz / tolerance);
+			sum += vis * w;
+			wsum += w;
+		}
+	}
+	// No sample on this surface (a thin object, an edge): take the one closest in depth.
+	imageStore(out_visibility, p, vec4(wsum > 1e-4 ? sum / wsum : best_vis, zp, 0.0, 0.0));
+}
+
+#else
+
+void main() {
+	const ivec2 lp = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(lp, params.lowres_size))) {
+		return;
+	}
+	const ivec2 p = sample_pixel(lp);
 	float depth = texelFetch(depth_buffer, p, 0).r;
 	if (depth <= 0.0) {
-		imageStore(out_visibility, p, vec4(1.0));
+		imageStore(out_visibility, lp, vec4(1.0, SKY_Z, 0.0, 0.0));
 		return;
 	}
 	vec2 uv = (vec2(p) + 0.5) / vec2(params.screen_size);
@@ -125,7 +203,7 @@ void main() {
 
 	// Facing away from the sun: the surface shadows itself, no ray needed.
 	if (dot(N, L) <= 0.0) {
-		imageStore(out_visibility, p, vec4(0.0));
+		imageStore(out_visibility, lp, vec4(0.0, -vertex.z, 0.0, 0.0));
 		return;
 	}
 	float offset = max(0.01, 0.002 * length(vertex));
@@ -133,5 +211,7 @@ void main() {
 	vec3 origin = (rq_params.view_to_world * vec4(o, 1.0)).xyz;
 	vec3 direction = normalize(mat3(rq_params.view_to_world) * L);
 	vec3 t = ray_query_shadow_transmittance(origin, direction, 0.001, params.t_max, rq_params.shadow_mask, RQ_ALPHA_LOD, rng);
-	imageStore(out_visibility, p, vec4(dot(t, vec3(0.2126, 0.7152, 0.0722))));
+	imageStore(out_visibility, lp, vec4(dot(t, vec3(0.2126, 0.7152, 0.0722)), -vertex.z, 0.0, 0.0));
 }
+
+#endif

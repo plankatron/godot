@@ -117,12 +117,17 @@ private:
 		int32_t screen_size[2];
 		uint32_t frame;
 		float t_max;
+		int32_t lowres_size[2];
+		uint32_t scale;
+		uint32_t pad;
 	};
-	static_assert(sizeof(SunPushConstant) == 96);
+	static_assert(sizeof(SunPushConstant) == 112);
 
+	// Mode 0: trace; mode 1 (MODE_UPSAMPLE): low-res mask -> full res.
 	RtSunShadowShaderRD sun_shader;
 	RID sun_shader_version;
 	RID sun_pipeline;
+	RID sun_upsample_pipeline;
 
 public:
 	// p_depth: single-sample depth (reverse-Z) of the finished pre-pass.
@@ -147,12 +152,15 @@ public:
 	// direction) with last frame's accumulation (p_history[4], ignored when p_reset) into p_out[4]. Projections WITHOUT depth correction.
 	void temporal(RID p_depth, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames);
 
-	// Ray-traced sun shadow: p_visibility (R16F, p_screen_size) = the sun's visibility per pixel of
+	// Ray-traced sun shadow: p_visibility (RG16F, p_screen_size; r = visibility) = the sun's visibility per pixel of
 	// the depth pre-pass (its normal is rebuilt from depth). p_to_sun: view-space unit direction toward the sun;
 	// p_tan_half_angle: the sun disc's half angle (0 = hard). p_rq_set / p_rq_bindless_set as for
 	// shade(). False when the device has no ray queries or the shader failed to compile.
-	bool has_ray_traced_sun() const { return sun_pipeline.is_valid(); }
-	void sun_shadow(RID p_depth, Size2i p_screen_size, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set);
+	// p_scale 2 / 4 (directional_shadow/ray_traced_resolution): one ray per 2x2 / 4x4 block into
+	// p_lowres (RG16F, sun_lowres_size()), then a depth-aware upsample into p_visibility.
+	bool has_ray_traced_sun() const { return sun_pipeline.is_valid() && sun_upsample_pipeline.is_valid(); }
+	static Size2i sun_lowres_size(const Size2i &p_screen_size, uint32_t p_scale) { return Size2i(Math::division_round_up(uint32_t(MAX(1, p_screen_size.width)), p_scale), Math::division_round_up(uint32_t(MAX(1, p_screen_size.height)), p_scale)); }
+	void sun_shadow(RID p_depth, Size2i p_screen_size, uint32_t p_scale, RID p_lowres, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set);
 
 	ManyLights();
 	~ManyLights();
