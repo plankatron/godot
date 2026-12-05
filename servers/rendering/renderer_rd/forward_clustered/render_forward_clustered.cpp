@@ -67,8 +67,24 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_specular()
 	}
 }
 
-bool RenderForwardClustered::_many_lights_half_res_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const {
-	return many_lights != nullptr && p_render_buffers.is_valid() && p_render_buffers->get_view_count() == 1 && p_render_buffers->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res");
+// hyper-games #261: only with a lamp (omni / spot) among the view's culled lights. Without one the
+// half-res passes and the normal + roughness pre-pass they force light nothing: measured +16..27 %
+// GPU frame on the Mountain (0 lamps, in-run A/B), which made the setting read "slower".
+bool RenderForwardClustered::_many_lights_half_res_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers, const RenderDataRD *p_render_data) const {
+	if (many_lights == nullptr || !p_render_buffers.is_valid() || p_render_buffers->get_view_count() != 1 || p_render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED || !GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res")) {
+		return false;
+	}
+	if (!p_render_data || !p_render_data->lights) {
+		return false;
+	}
+	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
+	for (uint32_t li = 0; li < (uint32_t)p_render_data->lights->size(); li++) {
+		const RSE::LightType type = ls->light_get_type(ls->light_instance_get_base_light((*p_render_data->lights)[li]));
+		if (type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_many_lights_half_res() {
@@ -2607,7 +2623,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// hyper-games #261 M2: the half-res lighting reads the pre-pass normal + roughness. The ray-traced
 		// sun does not: it rebuilds its normal from depth, because a normal + roughness pre-pass runs
 		// every material's fragment shader (measured +1 ms pre-pass in the Mountain's caves).
-		if (depth_pass_mode == PASS_MODE_DEPTH && _many_lights_half_res_wanted(rb)) {
+		if (depth_pass_mode == PASS_MODE_DEPTH && _many_lights_half_res_wanted(rb, p_render_data)) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -2906,7 +2922,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// are not in the pre-pass depth range of the tiles).
 	bool many_lights_active = false;
 	bool many_lights_half_res_active = false;
-	const bool many_lights_half_res = !is_reflection_probe && _many_lights_half_res_wanted(rb) && rb_data.is_valid() && rb_data->has_normal_roughness() && depth_pass_mode != PASS_MODE_DEPTH;
+	const bool many_lights_half_res = !is_reflection_probe && _many_lights_half_res_wanted(rb, p_render_data) && rb_data.is_valid() && rb_data->has_normal_roughness() && depth_pass_mode != PASS_MODE_DEPTH;
 
 	// The scene TLAS for ray queries from the raster view, built at most ONCE per frame for the readers
 	// below (many-lights lamp shadows, the ray-traced sun); _many_lights_ray_shadows_finish() after them.
