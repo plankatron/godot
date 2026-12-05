@@ -32,6 +32,7 @@
 
 #include "core/math/projection.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_candidates.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/many_lights_shade.glsl.gen.h"
 
 namespace RendererRD {
 
@@ -64,10 +65,36 @@ private:
 	RID shader_version;
 	RID pipeline;
 
+	// hyper-games #261 M2: half-res demodulated shading (many_lights_shade.glsl).
+	struct ShadePushConstant {
+		float inv_projection[16];
+		int32_t screen_size[2];
+		int32_t half_size[2];
+		uint32_t tiles_x;
+		uint32_t frame;
+		uint32_t samples;
+		uint32_t pad;
+		float shadow_atlas_pixel_size[2];
+		float pad2[2];
+	};
+	static_assert(sizeof(ShadePushConstant) == 112);
+
+	ManyLightsShadeShaderRD shade_shader;
+	RID shade_shader_version;
+	RID shade_pipeline;
+
 public:
 	// p_depth: single-sample depth (reverse-Z) of the finished pre-pass.
 	// p_projection: the camera projection WITHOUT depth correction (it is applied here).
 	void build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates);
+
+	static Size2i half_size(const Size2i &p_screen_size) { return Size2i((p_screen_size.width + 1) / 2, (p_screen_size.height + 1) / 2); }
+
+	// M2: shade the candidates at half resolution into three RGBA16F storage images of half_size():
+	// diffuse (rgb, view z in a), specular f0 part, specular f90 part. p_shadow_atlas is the depth
+	// texture of the positional shadow atlas (or a default depth texture), p_shadow_sampler the
+	// scene shader's comparison sampler.
+	void shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90);
 
 	ManyLights();
 	~ManyLights();

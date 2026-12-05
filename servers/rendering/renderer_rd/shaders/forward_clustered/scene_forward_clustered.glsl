@@ -2810,7 +2810,55 @@ void fragment_shader(in SceneData scene_data) {
 	// them in proportion to a cheap unshadowed estimate p_hat_s of f(c_s) / p_s and shade only
 	// those, each weighted by 1 / (MANY_LIGHTS_SAMPLES * q_s * p_s). p_hat_s > 0 wherever the light
 	// can reach this pixel (N.L is floored), so the estimate stays unbiased; TAA averages the noise.
-	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_MANY_LIGHTS)) {
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_MANY_LIGHTS_HALF_RES)) {
+		// hyper-games #261 M2: read the half-res lighting. Texel i of the half-res images was shaded
+		// at full-res pixel 2 i + jitter (jitter rotates over the 2x2 block every frame), so take the
+		// four nearest texels bilinearly, each weighted down by how far its view z is from ours.
+		ivec2 mlh_size = textureSize(sampler2D(many_lights_diffuse, SAMPLER_NEAREST_CLAMP), 0);
+		uint mlh_f4 = scene_data.frame_number & 3u;
+		vec2 mlh_jitter = vec2(float(mlh_f4 & 1u), float(mlh_f4 >> 1u));
+		vec2 mlh_t = (floor(gl_FragCoord.xy) - mlh_jitter) * 0.5;
+		ivec2 mlh_i0 = ivec2(floor(mlh_t));
+		vec2 mlh_f = mlh_t - vec2(mlh_i0);
+		float mlh_z = vertex.z;
+		float mlh_tolerance = max(abs(mlh_z) * 0.05, 0.01);
+		vec3 mlh_diffuse = vec3(0.0);
+		vec3 mlh_spec_f0 = vec3(0.0);
+		vec3 mlh_spec_f90 = vec3(0.0);
+		float mlh_wsum = 0.0;
+		ivec2 mlh_best = clamp(mlh_i0, ivec2(0), mlh_size - 1);
+		float mlh_best_dz = 1e30;
+		for (int mlh_k = 0; mlh_k < 4; mlh_k++) {
+			ivec2 o = ivec2(mlh_k & 1, mlh_k >> 1);
+			ivec2 tc = clamp(mlh_i0 + o, ivec2(0), mlh_size - 1);
+			vec4 d = texelFetch(sampler2D(many_lights_diffuse, SAMPLER_NEAREST_CLAMP), tc, 0);
+			float dz = abs(d.a - mlh_z);
+			if (dz < mlh_best_dz) {
+				mlh_best_dz = dz;
+				mlh_best = tc;
+			}
+			float wb = (o.x == 1 ? mlh_f.x : 1.0 - mlh_f.x) * (o.y == 1 ? mlh_f.y : 1.0 - mlh_f.y);
+			float w = wb * exp(-dz / mlh_tolerance);
+			mlh_diffuse += d.rgb * w;
+			mlh_spec_f0 += texelFetch(sampler2D(many_lights_spec_f0, SAMPLER_NEAREST_CLAMP), tc, 0).rgb * w;
+			mlh_spec_f90 += texelFetch(sampler2D(many_lights_spec_f90, SAMPLER_NEAREST_CLAMP), tc, 0).rgb * w;
+			mlh_wsum += w;
+		}
+		if (mlh_wsum > 1e-4) {
+			mlh_diffuse /= mlh_wsum;
+			mlh_spec_f0 /= mlh_wsum;
+			mlh_spec_f90 /= mlh_wsum;
+		} else {
+			// No texel at our depth (a thin edge): the closest one in depth.
+			mlh_diffuse = texelFetch(sampler2D(many_lights_diffuse, SAMPLER_NEAREST_CLAMP), mlh_best, 0).rgb;
+			mlh_spec_f0 = texelFetch(sampler2D(many_lights_spec_f0, SAMPLER_NEAREST_CLAMP), mlh_best, 0).rgb;
+			mlh_spec_f90 = texelFetch(sampler2D(many_lights_spec_f90, SAMPLER_NEAREST_CLAMP), mlh_best, 0).rgb;
+		}
+		// light_compute()'s F = f0 + (f90 - f0) * Fc, split per light in the shade pass.
+		float mlh_f90 = clamp(dot(vec3(f0), vec3(50.0 * 0.33)), float(metallic), 1.0);
+		diffuse_light += mlh_diffuse;
+		direct_specular_light += vec3(energy_compensation) * (vec3(f0) * mlh_spec_f0 + mlh_f90 * mlh_spec_f90);
+	} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_MANY_LIGHTS)) {
 #define MANY_LIGHTS_SAMPLES 2u
 		uvec2 ml_pixel = uvec2(gl_FragCoord.xy);
 		uint ml_tiles_x = (uint(round(1.0 / scene_data.screen_pixel_size.x)) + MANY_LIGHTS_TILE_SIZE - 1u) / MANY_LIGHTS_TILE_SIZE;
