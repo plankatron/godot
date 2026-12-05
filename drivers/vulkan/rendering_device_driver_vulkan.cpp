@@ -34,6 +34,7 @@
 #include "core/config/project_settings.h"
 #include "core/error/error_backtrace.h"
 #include "core/os/os.h"
+#include "core/os/rw_lock.h"
 #include "core/templates/fixed_vector.h"
 #include "drivers/vulkan/vulkan_hooks.h"
 
@@ -89,6 +90,16 @@
 	if (powervr_rogue_shader_crash_workaround_mutex) { \
 		powervr_rogue_shader_crash_workaround_mutex->lock(); \
 	}
+
+// ⛔ NVIDIA 580.178.04 (RTX 3070 Laptop) DEADLOCKS when vkCreateDevice runs while another
+// thread compiles a ray-query pipeline (hyper-games #261, hyper-tps 0.2018.0 on neutron):
+// vkCreateDevice holds a libnvidia-glcore lock and waits for a libcuda lock, while the
+// compile (glcore -> rtcore -> libcuda) holds the libcuda lock and waits for the glcore one.
+// Hit when a second RenderingDevice (dc-terrain's local compute device) is created at map
+// load while the worker pool compiles scene pipelines. So device creation takes this lock
+// exclusively and every shader/pipeline creation takes it shared: compiles still overlap
+// each other, they just never overlap a device creation. Process-wide (both devices).
+static RWLock vk_device_create_lock;
 
 #define POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK \
 	if (powervr_rogue_shader_crash_workaround_mutex) { \
@@ -1782,6 +1793,9 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 	create_info.ppEnabledExtensionNames = enabled_extension_names.ptr();
 	create_info.pEnabledFeatures = &requested_device_features;
 
+	{
+		// Exclusive: no shader/pipeline creation may run during vkCreateDevice (see vk_device_create_lock).
+		RWLockWrite device_create_guard(vk_device_create_lock);
 	if (VulkanHooks::get_singleton() != nullptr) {
 		bool device_created = VulkanHooks::get_singleton()->create_vulkan_device(&create_info, &vk_device);
 		ERR_FAIL_COND_V_MSG(!device_created, ERR_CANT_CREATE, "Couldn't create a Vulkan device through the VulkanHooks singleton.");
@@ -1880,6 +1894,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 
 		ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't create Vulkan device (VkResult error %d).", err));
 	}
+	} // vk_device_create_lock
 
 	for (uint32_t i = 0; i < queue_families.size(); i++) {
 		for (uint32_t j = 0; j < queue_families[i].size(); j++) {
@@ -4919,6 +4934,7 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 		shader_module_create_info.pCode = (const uint32_t *)(decoded_spirv.ptr());
 
 		POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+		RWLockRead device_create_guard(vk_device_create_lock);
 		res = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &vk_module);
 		POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
@@ -6721,6 +6737,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 					shader_module_create_info.codeSize = respv_optimized_data.size();
 
 					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+					RWLockRead device_create_guard(vk_device_create_lock);
 					VkResult err = vkCreateShaderModule(vk_device, &shader_module_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_SHADER_MODULE), &shader_module);
 					POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
@@ -6788,6 +6805,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
 
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+	RWLockRead device_create_guard(vk_device_create_lock);
 	VkResult err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
@@ -7354,6 +7372,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverVulkan::_rt_pipeline_library_crea
 	pipeline_create_info.pLibraryInterface = &library_interface;
 
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
+	RWLockRead device_create_guard(vk_device_create_lock);
 	VkResult err = device_functions.CreateRaytracingPipelinesKHR(vk_device, VK_NULL_HANDLE, pipelines_cache.vk_cache, 1, &pipeline_create_info, nullptr, &vk_pipeline);
 	ERR_FAIL_COND_V_MSG(err, RaytracingPipelineID(), vformat("Couldn't create Vulkan raytracing pipeline library (VkResult error %d).", err));
 
@@ -7471,6 +7490,7 @@ RDD::RaytracingPipelineID RenderingDeviceDriverVulkan::_rt_pipeline_link(VectorV
 	pipeline_create_info.pLibraryInterface = &library_interface;
 
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
+	RWLockRead device_create_guard(vk_device_create_lock);
 	VkResult err = device_functions.CreateRaytracingPipelinesKHR(vk_device, VK_NULL_HANDLE, pipelines_cache.vk_cache, 1, &pipeline_create_info, nullptr, &vk_pipeline);
 	ERR_FAIL_COND_V_MSG(err, RaytracingPipelineID(), vformat("Couldn't link Vulkan raytracing pipeline (VkResult error %d).", err));
 
@@ -7592,6 +7612,7 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
 
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+	RWLockRead device_create_guard(vk_device_create_lock);
 	VkResult err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
