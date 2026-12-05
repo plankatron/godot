@@ -11,7 +11,7 @@
 // pixel of its 2x2 block (which one rotates per frame), takes the same big-tile candidates as M1
 // (many_lights_candidates.glsl), resamples SAMPLES of them by an unshadowed estimate and shades those
 // with a hard shadow-map test. Output, per half-res pixel:
-//   diffuse  = sum w * color * attenuation * shadow * burley_NL           (rgb), view-space z (a)
+//   diffuse  = sum w * color * attenuation * shadow * lambert_NL          (rgb), view-space z (a)
 //   spec_f0  = sum w * color * att * shadow * spec_amount * NL*D*G * (1 - Fc)
 //   spec_f90 = sum w * color * att * shadow * spec_amount * NL*D*G * Fc
 // with Fc = (1 - L.H)^5, so the material's specular is f0 * spec_f0 + f90 * spec_f90 (times its
@@ -53,6 +53,10 @@ layout(set = 0, binding = 5) uniform sampler2DShadow shadow_atlas;
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D out_diffuse;
 layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D out_spec_f0;
 layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D out_spec_f90;
+// Normal-map detail: xyz = luminance-weighted mean light direction (view space; its length is
+// the coherence k, 1 = one direction), w = dot(N, normalize(xyz)) with the normal shaded here.
+// The opaque pass rescales the diffuse by its own full-res N . L over this w.
+layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D out_direction;
 
 layout(push_constant, std430) uniform Params {
 	mat4 inv_projection;
@@ -148,6 +152,7 @@ void main() {
 		imageStore(out_diffuse, hp, vec4(0.0));
 		imageStore(out_spec_f0, hp, vec4(0.0));
 		imageStore(out_spec_f90, hp, vec4(0.0));
+		imageStore(out_direction, hp, vec4(0.0));
 		return;
 	}
 
@@ -196,6 +201,8 @@ void main() {
 	vec3 diffuse = vec3(0.0);
 	vec3 spec_f0 = vec3(0.0);
 	vec3 spec_f90 = vec3(0.0);
+	vec3 dir_sum = vec3(0.0);
+	float dir_weight = 0.0;
 
 	if (total > 0.0) {
 		float alpha_ggx = roughness * roughness;
@@ -244,11 +251,14 @@ void main() {
 			float cLdotH = clamp(dot(L, H), 0.0, 1.0);
 			float cNdotH = clamp(dot(N, H), 0.0, 1.0);
 
-			// Burley diffuse (DIFFUSE_BURLEY, the default render mode).
-			float fd90_minus_1 = 2.0 * cLdotH * cLdotH * roughness - 0.5;
-			float fdv = 1.0 + fd90_minus_1 * schlick(cNdotV);
-			float fdl = 1.0 + fd90_minus_1 * schlick(cNdotL);
-			diffuse += radiance * ((1.0 / M_PI) * fdv * fdl * cNdotL);
+			// Lambert: the scene shaders' default diffuse mode (scene_shader_forward_clustered.cpp,
+			// diffuse_modei = DIFFUSE_LAMBERT). Materials with diffuse_burley / _lambert_wrap / _toon
+			// get Lambert here (not in the pre-pass, so not knowable per pixel).
+			vec3 d = radiance * ((1.0 / M_PI) * cNdotL);
+			diffuse += d;
+			float dl = dot(d, vec3(0.2126, 0.7152, 0.0722));
+			dir_sum += L * dl;
+			dir_weight += dl;
 
 			if (roughness > 0.0) {
 				// D_GGX + V_GGX as in light_compute() (float path).
@@ -267,4 +277,8 @@ void main() {
 	imageStore(out_diffuse, hp, vec4(diffuse, vertex.z));
 	imageStore(out_spec_f0, hp, vec4(spec_f0, 0.0));
 	imageStore(out_spec_f90, hp, vec4(spec_f90, 0.0));
+	vec3 dir_mean = dir_weight > 0.0 ? dir_sum / dir_weight : vec3(0.0);
+	float dir_len = length(dir_mean);
+	float shaded_ndl = dir_len > 1e-4 ? max(dot(N, dir_mean / dir_len), 0.0) : 0.0;
+	imageStore(out_direction, hp, vec4(dir_mean, shaded_ndl));
 }
