@@ -673,6 +673,11 @@ bool RenderForwardClusteredPT::pathtracing_is_used(RID p_env, RID p_viewport) co
 // hyper-games #261: the half-res many-lights path with ray-traced shadows traces the raster view's
 // own TLAS, so the cull must gather the RT instance lists for it (_many_lights_ray_shadows_prepare).
 bool RenderForwardClusteredPT::raster_wants_rt_instances(RID p_env, RID p_viewport) const {
+	// The half-res path needs MSAA off (_many_lights_half_res_wanted). With MSAA on it never runs,
+	// and a view that skipped its atlas shadows here would have no lamp shadows at all.
+	if (p_viewport.is_valid() && RSG::viewport->viewport_get_msaa_3d(p_viewport) != RSE::VIEWPORT_MSAA_DISABLED) {
+		return false;
+	}
 	return GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res") &&
 			GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows") &&
 			RD::get_singleton()->has_feature(RD::SUPPORTS_RAYTRACING_PIPELINE) &&

@@ -1531,6 +1531,12 @@ bool RendererViewport::viewport_get_use_pathtracing(RID p_viewport) const {
 	return viewport->use_pathtracing;
 }
 
+RSE::ViewportMSAA RendererViewport::viewport_get_msaa_3d(RID p_viewport) const {
+	const Viewport *viewport = viewport_owner.get_or_null(p_viewport);
+	ERR_FAIL_NULL_V(viewport, RSE::VIEWPORT_MSAA_DISABLED);
+	return viewport->msaa_3d;
+}
+
 void RendererViewport::viewport_set_use_taa(RID p_viewport, bool p_use_taa) {
 	Viewport *viewport = viewport_owner.get_or_null(p_viewport);
 	ERR_FAIL_NULL(viewport);
