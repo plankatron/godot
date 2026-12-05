@@ -89,9 +89,9 @@ ManyLights::~ManyLights() {
 	}
 }
 
-void ManyLights::sun_shadow(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set) {
+void ManyLights::sun_shadow(RID p_depth, Size2i p_screen_size, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set) {
 	ERR_FAIL_COND(!sun_pipeline.is_valid());
-	ERR_FAIL_COND(p_depth.is_null() || p_normal_roughness.is_null() || p_visibility.is_null() || p_rq_set.is_null() || p_rq_bindless_set.is_null());
+	ERR_FAIL_COND(p_depth.is_null() || p_visibility.is_null() || p_rq_set.is_null() || p_rq_bindless_set.is_null());
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -101,7 +101,6 @@ void ManyLights::sun_shadow(RID p_depth, RID p_normal_roughness, Size2i p_screen
 
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_depth }));
-	RD::Uniform u_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_normal_roughness }));
 	RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 2, p_visibility);
 
 	Projection correction;
@@ -122,7 +121,7 @@ void ManyLights::sun_shadow(RID p_depth, RID p_normal_roughness, Size2i p_screen
 	RD::get_singleton()->draw_command_begin_label("Ray Traced Sun Shadow");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, sun_pipeline);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_normal, u_out), 0);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_out), 0);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_rq_set, 1);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_rq_bindless_set, 2);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SunPushConstant));

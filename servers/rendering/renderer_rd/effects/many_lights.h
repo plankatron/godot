@@ -148,11 +148,11 @@ public:
 	void temporal(RID p_depth, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames);
 
 	// Ray-traced sun shadow: p_visibility (R16F, p_screen_size) = the sun's visibility per pixel of
-	// the depth + normal pre-pass. p_to_sun: view-space unit direction toward the sun;
+	// the depth pre-pass (its normal is rebuilt from depth). p_to_sun: view-space unit direction toward the sun;
 	// p_tan_half_angle: the sun disc's half angle (0 = hard). p_rq_set / p_rq_bindless_set as for
 	// shade(). False when the device has no ray queries or the shader failed to compile.
 	bool has_ray_traced_sun() const { return sun_pipeline.is_valid(); }
-	void sun_shadow(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set);
+	void sun_shadow(RID p_depth, Size2i p_screen_size, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set);
 
 	ManyLights();
 	~ManyLights();
