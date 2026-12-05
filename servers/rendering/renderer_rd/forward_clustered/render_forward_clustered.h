@@ -142,10 +142,15 @@ public:
 		// hyper-games #261 M1: this viewport's big-tile light candidates (RendererRD::ManyLights).
 		RID many_lights_candidates;
 		uint32_t many_lights_candidates_size = 0;
-		// hyper-games #261 M2: half-res demodulated lighting (ManyLights::shade()), RGBA16F.
-		RID many_lights_diffuse;
-		RID many_lights_spec_f0;
-		RID many_lights_spec_f90;
+		// hyper-games #261 M2: half-res demodulated lighting, RGBA16F: [0] diffuse, [1] spec f0,
+		// [2] spec f90, [3] mean light direction + shaded N.L. raw = this frame's ManyLights::shade(); history = ping-pong accumulation of
+		// ManyLights::temporal(), [many_lights_history_index] is this frame's (the one the opaque
+		// pass reads).
+		RID many_lights_raw[4];
+		RID many_lights_history[2][4];
+		uint32_t many_lights_history_index = 0;
+		uint64_t many_lights_last_frame = 0;
+		bool many_lights_history_valid = false;
 		Size2i many_lights_half_size;
 		void free_many_lights_half_res();
 		void ensure_many_lights_half_res(const Size2i &p_half_size);

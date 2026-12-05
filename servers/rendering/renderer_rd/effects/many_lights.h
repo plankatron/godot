@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_candidates.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_shade.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/many_lights_temporal.glsl.gen.h"
 
 namespace RendererRD {
 
@@ -83,6 +84,24 @@ private:
 	RID shade_shader_version;
 	RID shade_pipeline;
 
+	struct TemporalPushConstant {
+		float reproject[16];
+		float inv_projection_w[4];
+		int32_t screen_size[2];
+		int32_t half_size[2];
+		uint32_t frame;
+		uint32_t reset;
+		float max_frames;
+		float depth_tolerance;
+		uint32_t debug;
+		uint32_t pad[3];
+	};
+	static_assert(sizeof(TemporalPushConstant) == 128);
+
+	ManyLightsTemporalShaderRD temporal_shader;
+	RID temporal_shader_version;
+	RID temporal_pipeline;
+
 public:
 	// p_depth: single-sample depth (reverse-Z) of the finished pre-pass.
 	// p_projection: the camera projection WITHOUT depth correction (it is applied here).
@@ -94,7 +113,11 @@ public:
 	// diffuse (rgb, view z in a), specular f0 part, specular f90 part. p_shadow_atlas is the depth
 	// texture of the positional shadow atlas (or a default depth texture), p_shadow_sampler the
 	// scene shader's comparison sampler.
-	void shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90);
+	void shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90, RID p_direction);
+
+	// M2: accumulate this frame's shade() output (p_current[4]: diffuse, spec f0, spec f90,
+	// direction) with last frame's accumulation (p_history[4], ignored when p_reset) into p_out[4]. Projections WITHOUT depth correction.
+	void temporal(RID p_depth, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames);
 
 	ManyLights();
 	~ManyLights();

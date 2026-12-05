@@ -544,6 +544,8 @@ many_lights_candidates;
 layout(set = 1, binding = 40) uniform texture2D many_lights_diffuse;
 layout(set = 1, binding = 41) uniform texture2D many_lights_spec_f0;
 layout(set = 1, binding = 42) uniform texture2D many_lights_spec_f90;
+// xyz = mean light direction (length = coherence), w = N . L with the normal the shade pass used.
+layout(set = 1, binding = 43) uniform texture2D many_lights_direction;
 
 // Same curve as get_omni_attenuation(), in float: the half version overflows near the light
 // (pow(0.0001, -2) = 1e8 > 65504) and would turn the pick weights into inf / NaN.

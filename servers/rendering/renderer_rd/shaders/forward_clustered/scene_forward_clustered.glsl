@@ -2825,6 +2825,7 @@ void fragment_shader(in SceneData scene_data) {
 		vec3 mlh_diffuse = vec3(0.0);
 		vec3 mlh_spec_f0 = vec3(0.0);
 		vec3 mlh_spec_f90 = vec3(0.0);
+		vec4 mlh_dir = vec4(0.0);
 		float mlh_wsum = 0.0;
 		ivec2 mlh_best = clamp(mlh_i0, ivec2(0), mlh_size - 1);
 		float mlh_best_dz = 1e30;
@@ -2842,17 +2843,31 @@ void fragment_shader(in SceneData scene_data) {
 			mlh_diffuse += d.rgb * w;
 			mlh_spec_f0 += texelFetch(sampler2D(many_lights_spec_f0, SAMPLER_NEAREST_CLAMP), tc, 0).rgb * w;
 			mlh_spec_f90 += texelFetch(sampler2D(many_lights_spec_f90, SAMPLER_NEAREST_CLAMP), tc, 0).rgb * w;
+			mlh_dir += texelFetch(sampler2D(many_lights_direction, SAMPLER_NEAREST_CLAMP), tc, 0) * w;
 			mlh_wsum += w;
 		}
 		if (mlh_wsum > 1e-4) {
 			mlh_diffuse /= mlh_wsum;
 			mlh_spec_f0 /= mlh_wsum;
 			mlh_spec_f90 /= mlh_wsum;
+			mlh_dir /= mlh_wsum;
 		} else {
 			// No texel at our depth (a thin edge): the closest one in depth.
 			mlh_diffuse = texelFetch(sampler2D(many_lights_diffuse, SAMPLER_NEAREST_CLAMP), mlh_best, 0).rgb;
 			mlh_spec_f0 = texelFetch(sampler2D(many_lights_spec_f0, SAMPLER_NEAREST_CLAMP), mlh_best, 0).rgb;
 			mlh_spec_f90 = texelFetch(sampler2D(many_lights_spec_f90, SAMPLER_NEAREST_CLAMP), mlh_best, 0).rgb;
+			mlh_dir = texelFetch(sampler2D(many_lights_direction, SAMPLER_NEAREST_CLAMP), mlh_best, 0);
+		}
+		// Normal-map detail the half-res shading could not see: rescale the diffuse by this pixel's
+		// N . L over the N . L it was shaded with, along the mean light direction, as far as the
+		// light comes from one direction (coherence k = |mean direction|).
+		{
+			float k = length(mlh_dir.xyz);
+			if (k > 1e-3) {
+				float ndl = max(dot(vec3(normal), mlh_dir.xyz / k), 0.0);
+				float detail = clamp(ndl / max(mlh_dir.w, 0.05), 0.0, 4.0);
+				mlh_diffuse *= mix(1.0, detail, min(k, 1.0));
+			}
 		}
 		// light_compute()'s F = f0 + (f90 - f0) * Fc, split per light in the shade pass.
 		float mlh_f90 = clamp(dot(vec3(f0), vec3(50.0 * 0.33)), float(metallic), 1.0);

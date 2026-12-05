@@ -31,6 +31,7 @@
 #include "many_lights.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 using namespace RendererRD;
@@ -45,12 +46,17 @@ ManyLights::ManyLights() {
 	shade_shader.initialize(modes);
 	shade_shader_version = shade_shader.version_create();
 	shade_pipeline = RD::get_singleton()->compute_pipeline_create(shade_shader.version_get_shader(shade_shader_version, 0));
+
+	temporal_shader.initialize(modes);
+	temporal_shader_version = temporal_shader.version_create();
+	temporal_pipeline = RD::get_singleton()->compute_pipeline_create(temporal_shader.version_get_shader(temporal_shader_version, 0));
 }
 
 ManyLights::~ManyLights() {
 	// The pipeline is owned by the shader version.
 	shader.version_free(shader_version);
 	shade_shader.version_free(shade_shader_version);
+	temporal_shader.version_free(temporal_shader_version);
 }
 
 Size2i ManyLights::tile_count(const Size2i &p_screen_size) {
@@ -107,7 +113,7 @@ void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_
 	RD::get_singleton()->draw_command_end_label();
 }
 
-void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90) {
+void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90, RID p_direction) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -129,6 +135,7 @@ void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size
 	RD::Uniform u_diffuse(RD::UNIFORM_TYPE_IMAGE, 6, p_diffuse);
 	RD::Uniform u_spec_f0(RD::UNIFORM_TYPE_IMAGE, 7, p_spec_f0);
 	RD::Uniform u_spec_f90(RD::UNIFORM_TYPE_IMAGE, 8, p_spec_f90);
+	RD::Uniform u_direction(RD::UNIFORM_TYPE_IMAGE, 9, p_direction);
 
 	Projection correction;
 	correction.set_depth_correction(true);
@@ -151,8 +158,68 @@ void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size
 	RD::get_singleton()->draw_command_begin_label("Many Lights Shade");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, shade_pipeline);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_normal, u_omni, u_spot, u_candidates, u_shadow, u_diffuse, u_spec_f0, u_spec_f90), 0);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_normal, u_omni, u_spot, u_candidates, u_shadow, u_diffuse, u_spec_f0, u_spec_f90, u_direction), 0);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(ShadePushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, half.width, half.height, 1);
+	RD::get_singleton()->compute_list_end();
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void ManyLights::temporal(RID p_depth, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+	ERR_FAIL_COND(p_depth.is_null());
+
+	RID shader_rid = temporal_shader.version_get_shader(temporal_shader_version, 0);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_depth }));
+	RD::Uniform u_cur_d(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_current[0] }));
+	RD::Uniform u_cur_s0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_current[1] }));
+	RD::Uniform u_cur_s90(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest_sampler, p_current[2] }));
+	RD::Uniform u_his_d(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_sampler, p_history[0] }));
+	RD::Uniform u_his_s0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_sampler, p_history[1] }));
+	RD::Uniform u_his_s90(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, Vector<RID>({ nearest_sampler, p_history[2] }));
+	RD::Uniform u_out_d(RD::UNIFORM_TYPE_IMAGE, 7, p_out[0]);
+	RD::Uniform u_out_s0(RD::UNIFORM_TYPE_IMAGE, 8, p_out[1]);
+	RD::Uniform u_out_s90(RD::UNIFORM_TYPE_IMAGE, 9, p_out[2]);
+	RD::Uniform u_cur_dir(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ nearest_sampler, p_current[3] }));
+	RD::Uniform u_his_dir(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ nearest_sampler, p_history[3] }));
+	RD::Uniform u_out_dir(RD::UNIFORM_TYPE_IMAGE, 12, p_out[3]);
+
+	// (uv * 2 - 1, raw depth) of this frame -> view -> world -> last frame's view -> last frame's clip.
+	Projection correction;
+	correction.set_depth_correction(true);
+	const Projection inv_projection = (correction * p_projection).inverse();
+	const Projection prev_projection = correction * p_prev_projection;
+	const Projection reproject = prev_projection * Projection(p_prev_cam_transform.affine_inverse() * p_cam_transform) * inv_projection;
+
+	const Size2i half = half_size(p_screen_size);
+
+	TemporalPushConstant push_constant = {};
+	MaterialStorage::store_camera(reproject, push_constant.reproject);
+	for (int i = 0; i < 4; i++) {
+		push_constant.inv_projection_w[i] = inv_projection.columns[i][3];
+	}
+	push_constant.screen_size[0] = p_screen_size.width;
+	push_constant.screen_size[1] = p_screen_size.height;
+	push_constant.half_size[0] = half.width;
+	push_constant.half_size[1] = half.height;
+	push_constant.frame = p_frame;
+	push_constant.reset = p_reset ? 1 : 0;
+	push_constant.max_frames = MAX(1.0f, p_max_frames);
+	push_constant.depth_tolerance = 0.05f;
+	push_constant.debug = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_debug") ? 1 : 0;
+
+	RD::get_singleton()->draw_command_begin_label("Many Lights Temporal");
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, temporal_pipeline);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_cur_d, u_cur_s0, u_cur_s90, u_his_d, u_his_s0, u_his_s90, u_out_d, u_out_s0, u_out_s90, u_cur_dir, u_his_dir, u_out_dir), 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(TemporalPushConstant));
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, half.width, half.height, 1);
 	RD::get_singleton()->compute_list_end();
 	RD::get_singleton()->draw_command_end_label();

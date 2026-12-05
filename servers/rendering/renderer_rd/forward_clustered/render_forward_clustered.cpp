@@ -72,18 +72,21 @@ bool RenderForwardClustered::_many_lights_half_res_wanted(const Ref<RenderSceneB
 }
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_many_lights_half_res() {
-	RID *textures[3] = { &many_lights_diffuse, &many_lights_spec_f0, &many_lights_spec_f90 };
-	for (RID *t : textures) {
-		if (t->is_valid()) {
-			RD::get_singleton()->free_rid(*t);
-			*t = RID();
+	for (uint32_t i = 0; i < 4; i++) {
+		RID *textures[3] = { &many_lights_raw[i], &many_lights_history[0][i], &many_lights_history[1][i] };
+		for (RID *t : textures) {
+			if (t->is_valid()) {
+				RD::get_singleton()->free_rid(*t);
+				*t = RID();
+			}
 		}
 	}
 	many_lights_half_size = Size2i();
+	many_lights_history_valid = false;
 }
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_many_lights_half_res(const Size2i &p_half_size) {
-	if (many_lights_diffuse.is_valid() && many_lights_half_size == p_half_size) {
+	if (many_lights_raw[0].is_valid() && many_lights_half_size == p_half_size) {
 		return;
 	}
 	free_many_lights_half_res();
@@ -92,12 +95,16 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_many_light
 	tf.width = p_half_size.width;
 	tf.height = p_half_size.height;
 	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
-	many_lights_diffuse = RD::get_singleton()->texture_create(tf, RD::TextureView());
-	RD::get_singleton()->set_resource_name(many_lights_diffuse, "Many Lights Diffuse");
-	many_lights_spec_f0 = RD::get_singleton()->texture_create(tf, RD::TextureView());
-	RD::get_singleton()->set_resource_name(many_lights_spec_f0, "Many Lights Spec F0");
-	many_lights_spec_f90 = RD::get_singleton()->texture_create(tf, RD::TextureView());
-	RD::get_singleton()->set_resource_name(many_lights_spec_f90, "Many Lights Spec F90");
+	static const char *names[4] = { "Diffuse", "Spec F0", "Spec F90", "Direction" };
+	for (uint32_t i = 0; i < 4; i++) {
+		many_lights_raw[i] = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		RD::get_singleton()->set_resource_name(many_lights_raw[i], String("Many Lights Raw ") + names[i]);
+		for (uint32_t h = 0; h < 2; h++) {
+			many_lights_history[h][i] = RD::get_singleton()->texture_create(tf, RD::TextureView());
+			RD::get_singleton()->set_resource_name(many_lights_history[h][i], String("Many Lights History ") + itos(h) + " " + names[i]);
+		}
+	}
+	many_lights_history_valid = false;
 	many_lights_half_size = p_half_size;
 }
 
@@ -2883,7 +2890,20 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 			const uint32_t ml_samples = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_samples"), 1, 16));
 			RENDER_TIMESTAMP("Many Lights Shade");
-			many_lights->shade(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_spot_light_buffer(), rb_data->many_lights_candidates, ml_atlas, scene_shader.shadow_sampler, p_render_data->scene_data->shadow_atlas_pixel_size, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, ml_samples, rb_data->many_lights_diffuse, rb_data->many_lights_spec_f0, rb_data->many_lights_spec_f90);
+			many_lights->shade(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_spot_light_buffer(), rb_data->many_lights_candidates, ml_atlas, scene_shader.shadow_sampler, p_render_data->scene_data->shadow_atlas_pixel_size, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, ml_samples, rb_data->many_lights_raw[0], rb_data->many_lights_raw[1], rb_data->many_lights_raw[2], rb_data->many_lights_raw[3]);
+
+			// Temporal accumulation into the other history buffer. History is dropped when this
+			// viewport skipped a frame (the feature was off, or it was not drawn).
+			const uint64_t ml_frame = p_render_data->scene_data->frame_number;
+			const bool ml_reset = !rb_data->many_lights_history_valid || rb_data->many_lights_last_frame + 1 != ml_frame;
+			const uint32_t ml_prev = rb_data->many_lights_history_index;
+			const uint32_t ml_cur = ml_prev ^ 1;
+			const float ml_max_frames = float(CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_history_frames"), 1, 64));
+			RENDER_TIMESTAMP("Many Lights Temporal");
+			many_lights->temporal(rb->get_depth_texture(0), ml_size, rb_data->many_lights_raw, rb_data->many_lights_history[ml_prev], rb_data->many_lights_history[ml_cur], p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, uint32_t(ml_frame), ml_reset, ml_max_frames);
+			rb_data->many_lights_history_index = ml_cur;
+			rb_data->many_lights_last_frame = ml_frame;
+			rb_data->many_lights_history_valid = true;
 			many_lights_half_res_active = true;
 		}
 	}
@@ -4419,13 +4439,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 	{
 		// hyper-games #261 M2: this viewport's half-res lighting, or black.
 		RID black = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
-		const bool ml_valid = rb_data.is_valid() && rb_data->many_lights_diffuse.is_valid();
-		const RID ml_textures[3] = {
-			ml_valid ? rb_data->many_lights_diffuse : black,
-			ml_valid ? rb_data->many_lights_spec_f0 : black,
-			ml_valid ? rb_data->many_lights_spec_f90 : black,
+		const bool ml_valid = rb_data.is_valid() && rb_data->many_lights_raw[0].is_valid();
+		const uint32_t ml_h = ml_valid ? rb_data->many_lights_history_index : 0;
+		const RID ml_textures[4] = {
+			ml_valid ? rb_data->many_lights_history[ml_h][0] : black,
+			ml_valid ? rb_data->many_lights_history[ml_h][1] : black,
+			ml_valid ? rb_data->many_lights_history[ml_h][2] : black,
+			ml_valid ? rb_data->many_lights_history[ml_h][3] : black,
 		};
-		for (uint32_t i = 0; i < 3; i++) {
+		for (uint32_t i = 0; i < 4; i++) {
 			RD::Uniform u;
 			u.binding = 40 + i;
 			u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
@@ -5873,6 +5895,11 @@ RenderForwardClustered::RenderForwardClustered() {
 	// no MSAA, camera views only. Implies the candidates of stochastic_lights. Experimental.
 	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_half_res", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_samples", PROPERTY_HINT_RANGE, "1,16,1"), 4);
+	// M2 temporal accumulation: at most this many frames are averaged (1 = no accumulation).
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_history_frames", PROPERTY_HINT_RANGE, "1,64,1"), 16);
+	// M2 debug view: lamp lighting replaced by the temporal pass's state (red = history reset,
+	// green = valid history footprint, blue = frames accumulated).
+	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_debug", false);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */
