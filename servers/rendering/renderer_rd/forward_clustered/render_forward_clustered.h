@@ -157,9 +157,11 @@ public:
 
 		// hyper-games #261 (user 2026-12-05): the ray-traced sun visibility, R16F at the internal size.
 		RID rt_sun_visibility;
+		RID rt_sun_lowres; // only with ray_traced_resolution Half / Quarter
 		Size2i rt_sun_size;
+		uint32_t rt_sun_scale = 1;
 		void free_rt_sun();
-		void ensure_rt_sun(const Size2i &p_size);
+		void ensure_rt_sun(const Size2i &p_size, uint32_t p_scale);
 
 		void ensure_specular();
 		bool has_specular() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }

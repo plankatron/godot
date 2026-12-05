@@ -96,22 +96,36 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_rt_sun() {
 		RD::get_singleton()->free_rid(rt_sun_visibility);
 		rt_sun_visibility = RID();
 	}
+	if (rt_sun_lowres.is_valid()) {
+		RD::get_singleton()->free_rid(rt_sun_lowres);
+		rt_sun_lowres = RID();
+	}
 	rt_sun_size = Size2i();
+	rt_sun_scale = 1;
 }
 
-void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_rt_sun(const Size2i &p_size) {
-	if (rt_sun_visibility.is_valid() && rt_sun_size == p_size) {
+void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_rt_sun(const Size2i &p_size, uint32_t p_scale) {
+	if (rt_sun_visibility.is_valid() && rt_sun_size == p_size && rt_sun_scale == p_scale) {
 		return;
 	}
 	free_rt_sun();
 	RD::TextureFormat tf;
-	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	// r = visibility (what the opaque pass reads), g = the traced pixel's view distance (upsample).
+	tf.format = RD::DATA_FORMAT_R16G16_SFLOAT;
 	tf.width = p_size.width;
 	tf.height = p_size.height;
 	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
 	rt_sun_visibility = RD::get_singleton()->texture_create(tf, RD::TextureView());
 	RD::get_singleton()->set_resource_name(rt_sun_visibility, "Ray Traced Sun Visibility");
+	if (p_scale > 1) {
+		const Size2i lowres = RendererRD::ManyLights::sun_lowres_size(p_size, p_scale);
+		tf.width = lowres.width;
+		tf.height = lowres.height;
+		rt_sun_lowres = RD::get_singleton()->texture_create(tf, RD::TextureView());
+		RD::get_singleton()->set_resource_name(rt_sun_lowres, "Ray Traced Sun Visibility (low res)");
+	}
 	rt_sun_size = p_size;
+	rt_sun_scale = p_scale;
 }
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_many_lights_half_res(const Size2i &p_half_size) {
@@ -2916,10 +2930,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		float tan_angle = 0.0;
 		if (RendererRD::LightStorage::get_singleton()->get_first_shadowed_directional(p_render_data->directional_light_count, to_sun, tan_angle) >= 0 && rq_prepare()) {
 			const Size2i sun_size = rb->get_internal_size();
-			rb_data->ensure_rt_sun(sun_size);
+			// directional_shadow/ray_traced_resolution: 0 Full, 1 Half, 2 Quarter -> one ray per 1, 4, 16 px.
+			const uint32_t sun_scale = 1u << CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/directional_shadow/ray_traced_resolution"), 0, 2);
+			rb_data->ensure_rt_sun(sun_size, sun_scale);
 			RENDER_TIMESTAMP("Ray Traced Sun Shadow");
 			// t_max: far enough for any caster in a map (the TLAS holds what the cull gathered).
-			many_lights->sun_shadow(rb->get_depth_texture(0), sun_size, p_render_data->scene_data->cam_projection, to_sun.normalized(), tan_angle * 0.5, 10000.0, uint32_t(p_render_data->scene_data->frame_number), rb_data->rt_sun_visibility, rq_set, rq_bindless_set);
+			many_lights->sun_shadow(rb->get_depth_texture(0), sun_size, sun_scale, rb_data->rt_sun_lowres, p_render_data->scene_data->cam_projection, to_sun.normalized(), tan_angle * 0.5, 10000.0, uint32_t(p_render_data->scene_data->frame_number), rb_data->rt_sun_visibility, rq_set, rq_bindless_set);
 			rt_sun_active = true;
 		}
 	}
@@ -5985,6 +6001,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	// hyper-games #261 (user 2026-12-05): the first shadowed sun's shadow from one ray per pixel through
 	// the scene TLAS instead of its cascades, in the opaque pass. Needs ray queries, one view, MSAA off.
 	GLOBAL_DEF("rendering/lights_and_shadows/directional_shadow/ray_traced", false);
+	// User 2026-12-05: how many sun rays: Full = one per pixel, Half = one per 2x2 block, Quarter = one
+	// per 4x4 block (the pixel in the block changes every frame; a depth-aware upsample fills the rest).
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/directional_shadow/ray_traced_resolution", PROPERTY_HINT_ENUM, "Full,Half,Quarter"), 0);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */
