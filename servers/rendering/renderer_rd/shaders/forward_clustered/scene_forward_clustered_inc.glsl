@@ -527,6 +527,29 @@ vec3 get_energy_compensation(vec3 f0, float env) {
 	return 1.0 + f0 * (1.0 / env - 1.0);
 }
 
+// hyper-games #261 M1: per 128 px tile, 16 light candidates (many_lights_candidates.glsl):
+// uvec2(light index | MANY_LIGHTS_SPOT_BIT, floatBitsToUint(1 / p)), or MANY_LIGHTS_EMPTY.
+#define MANY_LIGHTS_TILE_SIZE 128u
+#define MANY_LIGHTS_STRATA 16u
+#define MANY_LIGHTS_SETS 4u
+#define MANY_LIGHTS_EMPTY 0xFFFFFFFFu
+#define MANY_LIGHTS_SPOT_BIT 0x80000000u
+layout(set = 1, binding = 39, std430) restrict readonly buffer ManyLightsCandidates {
+	uvec2 data[];
+}
+many_lights_candidates;
+
+// Same curve as get_omni_attenuation(), in float: the half version overflows near the light
+// (pow(0.0001, -2) = 1e8 > 65504) and would turn the pick weights into inf / NaN.
+float many_lights_falloff(float distance, float inv_radius, float decay) {
+	float nd = distance * inv_radius;
+	nd *= nd;
+	nd *= nd;
+	nd = max(1.0 - nd, 0.0);
+	nd *= nd;
+	return nd * pow(max(distance, 0.0001), -decay);
+}
+
 #ifdef TEXTURE_STREAMING
 // Texture streaming material feedback buffer access
 layout(set = 1, binding = 38, std430) buffer restrict MaterialFeedbackBuffer {
