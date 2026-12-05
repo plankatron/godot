@@ -2590,8 +2590,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER || scene_state.used_normal_texture) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
-		// hyper-games #261 M2: the half-res lighting reads the pre-pass normal + roughness.
-		if (depth_pass_mode == PASS_MODE_DEPTH && (_many_lights_half_res_wanted(rb) || _rt_sun_wanted(rb))) {
+		// hyper-games #261 M2: the half-res lighting reads the pre-pass normal + roughness. The ray-traced
+		// sun does not: it rebuilds its normal from depth, because a normal + roughness pre-pass runs
+		// every material's fragment shader (measured +1 ms pre-pass in the Mountain's caves).
+		if (depth_pass_mode == PASS_MODE_DEPTH && _many_lights_half_res_wanted(rb)) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -2906,10 +2908,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		return rq_ready;
 	};
 
-	// hyper-games #261 (user 2026-12-05): ray-traced sun shadow mask, from the finished depth + normal
+	// hyper-games #261 (user 2026-12-05): ray-traced sun shadow mask, from the finished depth
 	// pre-pass, for the opaque pass. The cascades are still drawn (transparent pass, fog, fallback).
 	bool rt_sun_active = false;
-	if (!is_reflection_probe && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && rb_data->has_normal_roughness() && depth_pass_mode != PASS_MODE_DEPTH && _rt_sun_wanted(rb)) {
+	if (!is_reflection_probe && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && _rt_sun_wanted(rb)) {
 		Vector3 to_sun;
 		float tan_angle = 0.0;
 		if (RendererRD::LightStorage::get_singleton()->get_first_shadowed_directional(p_render_data->directional_light_count, to_sun, tan_angle) >= 0 && rq_prepare()) {
@@ -2917,7 +2919,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rb_data->ensure_rt_sun(sun_size);
 			RENDER_TIMESTAMP("Ray Traced Sun Shadow");
 			// t_max: far enough for any caster in a map (the TLAS holds what the cull gathered).
-			many_lights->sun_shadow(rb->get_depth_texture(0), rb_data->get_normal_roughness(), sun_size, p_render_data->scene_data->cam_projection, to_sun.normalized(), tan_angle * 0.5, 10000.0, uint32_t(p_render_data->scene_data->frame_number), rb_data->rt_sun_visibility, rq_set, rq_bindless_set);
+			many_lights->sun_shadow(rb->get_depth_texture(0), sun_size, p_render_data->scene_data->cam_projection, to_sun.normalized(), tan_angle * 0.5, 10000.0, uint32_t(p_render_data->scene_data->frame_number), rb_data->rt_sun_visibility, rq_set, rq_bindless_set);
 			rt_sun_active = true;
 		}
 	}

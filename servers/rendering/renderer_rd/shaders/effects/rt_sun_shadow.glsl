@@ -5,7 +5,7 @@
 #VERSION_DEFINES
 
 // hyper-games #261 (user 2026-12-05): RAY-TRACED SUN SHADOW MASK. One thread per pixel of the
-// opaque pass: reconstruct the surface from the depth + normal pre-pass and shoot one shadow ray
+// opaque pass: reconstruct the surface from the depth pre-pass and shoot one shadow ray
 // toward the sun through the scene TLAS (the path tracer's, built for the raster view by
 // RenderForwardClusteredPT, the same one the many-lights lamp shadows use). Output: the sun's
 // visibility (1 lit .. 0 shadowed) per pixel; the opaque pass reads it instead of the cascades.
@@ -22,7 +22,6 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D depth_buffer;
-layout(set = 0, binding = 1) uniform sampler2D normal_roughness_buffer;
 layout(r16f, set = 0, binding = 2) uniform restrict writeonly image2D out_visibility;
 
 #include "../raytracing/raytracing_inc.glsl"
@@ -75,6 +74,29 @@ uint pcg(uint v) {
 	return (word >> 22u) ^ word;
 }
 
+vec3 view_pos(ivec2 q) {
+	q = clamp(q, ivec2(0), params.screen_size - 1);
+	vec2 uv = (vec2(q) + 0.5) / vec2(params.screen_size);
+	vec4 pv = params.inv_projection * vec4(uv * 2.0 - 1.0, texelFetch(depth_buffer, q, 0).r, 1.0);
+	return pv.xyz / pv.w;
+}
+
+// The geometric normal from depth alone, so the pre-pass can stay depth-only (a normal + roughness
+// pre-pass runs every material's fragment shader: +1 ms in the Mountain's caves, hyper-games #261).
+// Per axis, the neighbour on the same surface is the one with the smaller depth step: that keeps
+// silhouette pixels from bending toward the background. Only the ray offset and the "faces away
+// from the sun" test read it; the opaque pass shades with its own normal.
+vec3 depth_normal(ivec2 p, vec3 c) {
+	vec3 l = view_pos(p - ivec2(1, 0));
+	vec3 r = view_pos(p + ivec2(1, 0));
+	vec3 d = view_pos(p - ivec2(0, 1));
+	vec3 u = view_pos(p + ivec2(0, 1));
+	vec3 dx = abs(r.z - c.z) < abs(c.z - l.z) ? r - c : c - l;
+	vec3 dy = abs(u.z - c.z) < abs(c.z - d.z) ? u - c : c - d;
+	vec3 n = normalize(cross(dy, dx));
+	return dot(n, c) > 0.0 ? -n : n; // toward the camera (view space, camera at the origin)
+}
+
 void main() {
 	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(p, params.screen_size))) {
@@ -88,7 +110,7 @@ void main() {
 	vec2 uv = (vec2(p) + 0.5) / vec2(params.screen_size);
 	vec4 pv = params.inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
 	vec3 vertex = pv.xyz / pv.w;
-	vec3 N = normalize(texelFetch(normal_roughness_buffer, p, 0).xyz * 2.0 - 1.0);
+	vec3 N = depth_normal(p, vertex);
 	vec3 L = params.to_sun.xyz;
 
 	uint rng = pcg(uint(p.x) + uint(p.y) * 65536u + params.frame * 0x9E3779B9u);
