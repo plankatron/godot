@@ -3517,6 +3517,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 	// RT: build wider AABB cull volume for TLAS and light gathering.
 	cull.rt_enabled = p_reflection_probe.is_null() && scene_render->pathtracing_is_used(p_environment, p_viewport);
 	cull.rt_gather = cull.rt_enabled || (p_reflection_probe.is_null() && scene_render->raster_wants_rt_instances(p_environment, p_viewport));
+	cull.rt_lamp_shadows = !cull.rt_enabled && p_reflection_probe.is_null() && scene_render->raster_ray_traces_lamp_shadows(p_environment, p_viewport);
 	if (cull.rt_gather) {
 		float z_far = p_camera_data->main_projection.get_z_far();
 		Vector3 cam_origin = p_camera_data->main_transform.origin;
@@ -3675,7 +3676,8 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			// (rt_gather without rt_enabled: the many-lights half-res path, see
 			// raster_wants_rt_instances). Its opaque surfaces trace instead; transparent ones and
 			// the volumetric fog get no lamp shadows there.
-			if (!p_shadow_atlas.is_valid() || cull.rt_enabled || cull.rt_gather) {
+			// rt_lamp_shadows, not rt_gather: the ray-traced sun gathers too, and keeps the lamp atlas.
+			if (!p_shadow_atlas.is_valid() || cull.rt_enabled || cull.rt_lamp_shadows) {
 				continue;
 			}
 

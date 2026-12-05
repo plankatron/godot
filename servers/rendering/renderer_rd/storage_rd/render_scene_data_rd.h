@@ -77,6 +77,7 @@ public:
 	bool shadow_pass = false;
 	bool many_lights = false; // hyper-games #261: set by Forward+ when this frame's light candidates exist.
 	bool many_lights_half_res = false; // hyper-games #261 M2: the opaque pass reads the half-res lighting instead.
+	bool rt_sun_shadow = false; // hyper-games #261: the opaque pass reads the ray-traced sun visibility.
 
 	Size2 shadow_atlas_pixel_size;
 	Size2 directional_shadow_pixel_size;
@@ -121,6 +122,7 @@ private:
 		SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE = 1 << 11,
 		SCENE_DATA_FLAGS_USE_MANY_LIGHTS = 1 << 12, // hyper-games #261: stochastic omni/spot lights (Forward+).
 		SCENE_DATA_FLAGS_USE_MANY_LIGHTS_HALF_RES = 1 << 13, // hyper-games #261 M2: half-res demodulated omni/spot lighting.
+		SCENE_DATA_FLAGS_RT_SUN_SHADOW = 1 << 14, // hyper-games #261: ray-traced sun visibility mask.
 		SCENE_DATA_FLAGS_MAX
 	};
 

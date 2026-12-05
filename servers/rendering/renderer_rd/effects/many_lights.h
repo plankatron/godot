@@ -34,6 +34,7 @@
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_candidates.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_shade.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_temporal.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/rt_sun_shadow.glsl.gen.h"
 
 namespace RendererRD {
 
@@ -108,6 +109,21 @@ private:
 	RID temporal_shader_version;
 	RID temporal_pipeline;
 
+	// hyper-games #261 (user 2026-12-05): the ray-traced sun shadow mask (rt_sun_shadow.glsl). Only on
+	// SUPPORTS_RAY_QUERY; its sets 1 and 2 have the layout of the ray-query shade shader's.
+	struct SunPushConstant {
+		float inv_projection[16];
+		float to_sun[4];
+		int32_t screen_size[2];
+		uint32_t frame;
+		float t_max;
+	};
+	static_assert(sizeof(SunPushConstant) == 96);
+
+	RtSunShadowShaderRD sun_shader;
+	RID sun_shader_version;
+	RID sun_pipeline;
+
 public:
 	// p_depth: single-sample depth (reverse-Z) of the finished pre-pass.
 	// p_projection: the camera projection WITHOUT depth correction (it is applied here).
@@ -130,6 +146,13 @@ public:
 	// M2: accumulate this frame's shade() output (p_current[4]: diffuse, spec f0, spec f90,
 	// direction) with last frame's accumulation (p_history[4], ignored when p_reset) into p_out[4]. Projections WITHOUT depth correction.
 	void temporal(RID p_depth, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames);
+
+	// Ray-traced sun shadow: p_visibility (R16F, p_screen_size) = the sun's visibility per pixel of
+	// the depth + normal pre-pass. p_to_sun: view-space unit direction toward the sun;
+	// p_tan_half_angle: the sun disc's half angle (0 = hard). p_rq_set / p_rq_bindless_set as for
+	// shade(). False when the device has no ray queries or the shader failed to compile.
+	bool has_ray_traced_sun() const { return sun_pipeline.is_valid(); }
+	void sun_shadow(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set);
 
 	ManyLights();
 	~ManyLights();

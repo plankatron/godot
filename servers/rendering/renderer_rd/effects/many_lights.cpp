@@ -63,6 +63,17 @@ ManyLights::ManyLights() {
 	temporal_shader.initialize(modes);
 	temporal_shader_version = temporal_shader.version_create();
 	temporal_pipeline = RD::get_singleton()->compute_pipeline_create(temporal_shader.version_get_shader(temporal_shader_version, 0));
+
+	if (RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		sun_shader.initialize(modes);
+		sun_shader_version = sun_shader.version_create();
+		RID sun = sun_shader.version_get_shader(sun_shader_version, 0);
+		if (sun.is_valid()) {
+			sun_pipeline = RD::get_singleton()->compute_pipeline_create(sun);
+		} else {
+			WARN_PRINT("Ray-traced sun shadow shader did not compile; the sun keeps its shadow map.");
+		}
+	}
 }
 
 ManyLights::~ManyLights() {
@@ -73,6 +84,51 @@ ManyLights::~ManyLights() {
 		shade_rq_shader.version_free(shade_rq_shader_version);
 	}
 	temporal_shader.version_free(temporal_shader_version);
+	if (sun_shader_version.is_valid()) {
+		sun_shader.version_free(sun_shader_version);
+	}
+}
+
+void ManyLights::sun_shadow(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, const Projection &p_projection, const Vector3 &p_to_sun, float p_tan_half_angle, float p_t_max, uint32_t p_frame, RID p_visibility, RID p_rq_set, RID p_rq_bindless_set) {
+	ERR_FAIL_COND(!sun_pipeline.is_valid());
+	ERR_FAIL_COND(p_depth.is_null() || p_normal_roughness.is_null() || p_visibility.is_null() || p_rq_set.is_null() || p_rq_bindless_set.is_null());
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+	RID shader_rid = sun_shader.version_get_shader(sun_shader_version, 0);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_depth }));
+	RD::Uniform u_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_normal_roughness }));
+	RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 2, p_visibility);
+
+	Projection correction;
+	correction.set_depth_correction(true);
+	const Projection inv_projection = (correction * p_projection).inverse();
+
+	SunPushConstant push_constant = {};
+	MaterialStorage::store_camera(inv_projection, push_constant.inv_projection);
+	push_constant.to_sun[0] = p_to_sun.x;
+	push_constant.to_sun[1] = p_to_sun.y;
+	push_constant.to_sun[2] = p_to_sun.z;
+	push_constant.to_sun[3] = p_tan_half_angle;
+	push_constant.screen_size[0] = p_screen_size.width;
+	push_constant.screen_size[1] = p_screen_size.height;
+	push_constant.frame = p_frame;
+	push_constant.t_max = p_t_max;
+
+	RD::get_singleton()->draw_command_begin_label("Ray Traced Sun Shadow");
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, sun_pipeline);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_normal, u_out), 0);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_rq_set, 1);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_rq_bindless_set, 2);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SunPushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_screen_size.width, p_screen_size.height, 1);
+	RD::get_singleton()->compute_list_end();
+	RD::get_singleton()->draw_command_end_label();
 }
 
 Size2i ManyLights::tile_count(const Size2i &p_screen_size) {

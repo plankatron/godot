@@ -898,6 +898,19 @@ public:
 		}
 		return false;
 	}
+	// hyper-games #261: the directional light the ray-traced sun shadow traces for = the FIRST one with
+	// a shadow (the scene shader applies the mask to that one). r_to_sun: view-space unit direction
+	// toward it; r_tan_angle: tan of its angular diameter (0 = hard). -1 when none casts a shadow.
+	int get_first_shadowed_directional(uint32_t p_directional_light_count, Vector3 &r_to_sun, float &r_tan_angle) const {
+		for (uint32_t i = 0; i < p_directional_light_count; i++) {
+			if (directional_lights[i].shadow_opacity > 0.001) {
+				r_to_sun = Vector3(directional_lights[i].direction[0], directional_lights[i].direction[1], directional_lights[i].direction[2]);
+				r_tan_angle = directional_lights[i].softshadow_angle;
+				return int(i);
+			}
+		}
+		return -1;
+	}
 	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows);
 
 	/* REFLECTION PROBE */
