@@ -265,6 +265,9 @@ public:
 	RSE::PathtracingDenoiser environment_get_pathtracing_denoiser(RID p_env) const;
 	virtual bool pathtracing_is_used(RID p_env, RID p_viewport) const { return false; }
 	virtual bool pathtracing_uses_raster_list() const { return true; }
+	// hyper-games #261: a RASTER view that still wants the RT instance lists (and so a TLAS), for the
+	// many-lights ray-traced shadows. Unlike pathtracing_is_used() it changes nothing else in the cull.
+	virtual bool raster_wants_rt_instances(RID p_env, RID p_viewport) const { return false; }
 
 	// Adjustment
 	void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction);

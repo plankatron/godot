@@ -61,15 +61,30 @@ class RenderForwardClusteredPT : public RenderForwardClustered {
 	void _age_out_motion_vectors(const RenderDataRD *p_render_data);
 	void _update_pt_volumetric_fog(RenderDataRD *p_render_data, RTViewportState *p_rt_state, uint32_t p_directional_light_count, uint32_t p_positional_light_count);
 
+	// hyper-games #261 M2 ray-traced shadows (sets 1 and 2 of the ray-query shade shader).
+	struct ManyLightsRQParams {
+		float view_to_world[16];
+		uint32_t shadow_mask;
+		uint32_t pad[3];
+	};
+	RID ml_rq_ubo;
+	RID ml_rq_set;
+	RID ml_rq_bindless_set;
+	RID ml_rq_bindless_shader;
+	uint64_t ml_rq_bindless_version = UINT64_MAX;
+
 protected:
 	virtual void _render_scene(RenderDataRD *p_render_data, const Color &p_default_bg_color) override;
 	virtual void _render_buffers_debug_draw(const RenderDataRD *p_render_data) override;
 	virtual void _free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers) override;
 	virtual void _mesh_generate_extra_pipelines_for_surface_cache(GeometryInstanceSurfaceDataCache *p_surface_cache) override;
+	virtual bool _many_lights_ray_shadows_prepare(RenderDataRD *p_render_data, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, RID &r_set, RID &r_bindless_set) override;
+	virtual void _many_lights_ray_shadows_finish() override;
 
 public:
 	virtual bool pathtracing_is_used(RID p_env, RID p_viewport) const override;
 	virtual bool pathtracing_uses_raster_list() const override;
+	virtual bool raster_wants_rt_instances(RID p_env, RID p_viewport) const override;
 	virtual BitField<RSE::RenderingNotReadyReason> get_not_ready_reasons() override;
 
 	RenderForwardClusteredPT();

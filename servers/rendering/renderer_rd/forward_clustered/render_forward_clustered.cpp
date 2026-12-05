@@ -2889,8 +2889,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				ml_atlas = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
 			}
 			const uint32_t ml_samples = uint32_t(CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_samples"), 1, 16));
+			RID ml_rq_set;
+			RID ml_rq_bindless_set;
+			const bool ml_rq = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows") &&
+					_many_lights_ray_shadows_prepare(p_render_data, samplers, depth_prepass_uniform_buffer_index, ml_rq_set, ml_rq_bindless_set);
 			RENDER_TIMESTAMP("Many Lights Shade");
-			many_lights->shade(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_spot_light_buffer(), rb_data->many_lights_candidates, ml_atlas, scene_shader.shadow_sampler, p_render_data->scene_data->shadow_atlas_pixel_size, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, ml_samples, rb_data->many_lights_raw[0], rb_data->many_lights_raw[1], rb_data->many_lights_raw[2], rb_data->many_lights_raw[3]);
+			many_lights->shade(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_spot_light_buffer(), rb_data->many_lights_candidates, ml_atlas, scene_shader.shadow_sampler, p_render_data->scene_data->shadow_atlas_pixel_size, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, ml_samples, rb_data->many_lights_raw[0], rb_data->many_lights_raw[1], rb_data->many_lights_raw[2], rb_data->many_lights_raw[3], ml_rq_set, ml_rq_bindless_set);
+			if (ml_rq) {
+				_many_lights_ray_shadows_finish();
+			}
 
 			// Temporal accumulation into the other history buffer. History is dropped when this
 			// viewport skipped a frame (the feature was off, or it was not drawn).
@@ -5900,6 +5907,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	// M2 debug view: lamp lighting replaced by the temporal pass's state (red = history reset,
 	// green = valid history footprint, blue = frames accumulated).
 	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_debug", false);
+	// hyper-games #261: with the half-res path on, shadow the picked lights with one ray each through
+	// the scene TLAS (needs ray tracing; otherwise the positional shadow atlas, as before).
+	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_ray_traced_shadows", true);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */

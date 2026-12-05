@@ -47,6 +47,19 @@ ManyLights::ManyLights() {
 	shade_shader_version = shade_shader.version_create();
 	shade_pipeline = RD::get_singleton()->compute_pipeline_create(shade_shader.version_get_shader(shade_shader_version, 0));
 
+	if (RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
+		Vector<String> rq_modes;
+		rq_modes.push_back("\n#define USE_RAY_QUERY_SHADOWS\n");
+		shade_rq_shader.initialize(rq_modes);
+		shade_rq_shader_version = shade_rq_shader.version_create();
+		RID rq_shader = shade_rq_shader.version_get_shader(shade_rq_shader_version, 0);
+		if (rq_shader.is_valid()) {
+			shade_rq_pipeline = RD::get_singleton()->compute_pipeline_create(rq_shader);
+		} else {
+			WARN_PRINT("Many lights: the ray-traced shadow shader did not compile; using the shadow atlas.");
+		}
+	}
+
 	temporal_shader.initialize(modes);
 	temporal_shader_version = temporal_shader.version_create();
 	temporal_pipeline = RD::get_singleton()->compute_pipeline_create(temporal_shader.version_get_shader(temporal_shader_version, 0));
@@ -56,6 +69,9 @@ ManyLights::~ManyLights() {
 	// The pipeline is owned by the shader version.
 	shader.version_free(shader_version);
 	shade_shader.version_free(shade_shader_version);
+	if (shade_rq_shader_version.is_valid()) {
+		shade_rq_shader.version_free(shade_rq_shader_version);
+	}
 	temporal_shader.version_free(temporal_shader_version);
 }
 
@@ -113,7 +129,7 @@ void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_
 	RD::get_singleton()->draw_command_end_label();
 }
 
-void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90, RID p_direction) {
+void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size, RID p_omni_lights, RID p_spot_lights, RID p_candidates, RID p_shadow_atlas, RID p_shadow_sampler, const Vector2 &p_shadow_atlas_pixel_size, const Projection &p_projection, uint32_t p_frame, uint32_t p_samples, RID p_diffuse, RID p_spec_f0, RID p_spec_f90, RID p_direction, RID p_rq_set, RID p_rq_bindless_set) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -121,7 +137,8 @@ void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size
 	ERR_FAIL_COND(p_depth.is_null() || p_normal_roughness.is_null() || p_candidates.is_null() || p_shadow_atlas.is_null() || p_shadow_sampler.is_null());
 	ERR_FAIL_COND(p_diffuse.is_null() || p_spec_f0.is_null() || p_spec_f90.is_null());
 
-	RID shader_rid = shade_shader.version_get_shader(shade_shader_version, 0);
+	const bool use_rq = p_rq_set.is_valid() && p_rq_bindless_set.is_valid() && shade_rq_pipeline.is_valid();
+	RID shader_rid = use_rq ? shade_rq_shader.version_get_shader(shade_rq_shader_version, 0) : shade_shader.version_get_shader(shade_shader_version, 0);
 	ERR_FAIL_COND(shader_rid.is_null());
 
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
@@ -157,8 +174,12 @@ void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size
 
 	RD::get_singleton()->draw_command_begin_label("Many Lights Shade");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, shade_pipeline);
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, use_rq ? shade_rq_pipeline : shade_pipeline);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_normal, u_omni, u_spot, u_candidates, u_shadow, u_diffuse, u_spec_f0, u_spec_f90, u_direction), 0);
+	if (use_rq) {
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_rq_set, 1);
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, p_rq_bindless_set, 2);
+	}
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(ShadePushConstant));
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, half.width, half.height, 1);
 	RD::get_singleton()->compute_list_end();

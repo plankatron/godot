@@ -1276,6 +1276,15 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.shadow_opacity = 0.0;
 		}
 
+		// hyper-games #261: ray-traced many-lights shadows need no atlas slot, only "this light casts
+		// shadows and is in its shadow range". The atlas branch above only fills shadow_opacity for
+		// the lights that won a slot (88 with the default quadrants).
+		{
+			bool rt_in_range = !light->distance_fade || distance <= light->distance_fade_shadow + light->distance_fade_length;
+			light_data.rt_shadow_opacity = (p_using_shadows && has_shadow && rt_in_range) ? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade : 0.0;
+			light_data.pad = 0.0;
+		}
+
 		light_instance->cull_mask = light->cull_mask;
 
 		// hook for subclass to do further processing.

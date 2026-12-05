@@ -1007,6 +1007,11 @@ protected:
 	Scale3DMode _resolve_scale_3d_mode(Ref<RenderSceneBuffersRD> p_render_buffers) const;
 	void _render_3d_upscaling(const RenderDataRD *p_render_data, Scale3DMode p_scale_type, bool p_using_taa, double p_time_step, const DLSSRRGuideBuffers &p_dlss_rr);
 	virtual void _free_rt_viewport_state(RenderSceneBuffersRD *p_render_buffers);
+	// hyper-games #261 M2 ray-traced shadows. A renderer that can build a TLAS for this raster view
+	// builds it here and returns sets 1 and 2 of ManyLights::get_ray_query_shade_shader(); the base
+	// renderer has none. _finish() runs right after the shade dispatch when _prepare() returned true.
+	virtual bool _many_lights_ray_shadows_prepare(RenderDataRD *p_render_data, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, RID &r_set, RID &r_bindless_set) { return false; }
+	virtual void _many_lights_ray_shadows_finish() {}
 	// Compiles pipelines a subclass draws the surface with, after the surface cache's own were queued.
 	virtual void _mesh_generate_extra_pipelines_for_surface_cache(GeometryInstanceSurfaceDataCache *p_surface_cache) {}
 
