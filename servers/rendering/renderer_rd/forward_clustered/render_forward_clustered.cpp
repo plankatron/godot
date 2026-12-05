@@ -186,6 +186,12 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 		cluster_builder = nullptr;
 	}
 
+	if (many_lights_candidates.is_valid()) {
+		RD::get_singleton()->free_rid(many_lights_candidates);
+		many_lights_candidates = RID();
+		many_lights_candidates_size = 0;
+	}
+
 	if (fsr2_context) {
 		memdelete(fsr2_context);
 		fsr2_context = nullptr;
@@ -2803,6 +2809,27 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
 
+	// hyper-games #261 M1: big-tile light candidates from the finished pre-pass depth. Only the opaque
+	// pass uses them (the scene UBO flag is cleared again before the transparent pass, whose surfaces
+	// are not in the pre-pass depth range of the tiles).
+	bool many_lights_active = false;
+	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights")) {
+		RendererRD::LightStorage *ml_light_storage = RendererRD::LightStorage::get_singleton();
+		const Size2i ml_size = rb->get_internal_size();
+		const uint32_t ml_bytes = RendererRD::ManyLights::buffer_size(ml_size);
+		if (rb_data->many_lights_candidates_size != ml_bytes) {
+			if (rb_data->many_lights_candidates.is_valid()) {
+				RD::get_singleton()->free_rid(rb_data->many_lights_candidates);
+			}
+			rb_data->many_lights_candidates = RD::get_singleton()->storage_buffer_create(ml_bytes);
+			rb_data->many_lights_candidates_size = ml_bytes;
+		}
+		RENDER_TIMESTAMP("Many Lights Candidates");
+		many_lights->build_candidates(rb->get_depth_texture(0), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_omni_light_count(), ml_light_storage->get_spot_light_buffer(), ml_light_storage->get_spot_light_count(), p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, rb_data->many_lights_candidates);
+		many_lights_active = true;
+	}
+	p_render_data->scene_data->many_lights = many_lights_active;
+
 	RENDER_TIMESTAMP("Render Opaque Pass");
 
 	RD::get_singleton()->draw_command_begin_label("Render Opaque Pass");
@@ -3030,6 +3057,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
 
+	p_render_data->scene_data->many_lights = false; // hyper-games #261: opaque pass only
 	uint32_t transparent_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
 
 	rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, is_multiview, radiance_texture, samplers, transparent_pass_uniform_buffer_index, true);
@@ -4316,6 +4344,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 
 		RID texture = sscs.is_valid() ? sscs : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
 		u.append_id(texture);
+		uniforms.push_back(u);
+	}
+	{
+		// hyper-games #261 M1: this viewport's light candidates, or an all-EMPTY default.
+		RD::Uniform u;
+		u.binding = 39;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		RID candidates = (rb_data.is_valid() && rb_data->many_lights_candidates.is_valid()) ? rb_data->many_lights_candidates : many_lights_default_buffer;
+		u.append_id(candidates);
 		uniforms.push_back(u);
 	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
@@ -5750,6 +5787,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	GLOBAL_DEF("rendering/gpu_culling/occlusion_skip_idle", true);
 	// S4c experiment: test the mesh's vertex bounds, not the (custom) instance AABB. Debug only.
 	GLOBAL_DEF("rendering/gpu_culling/occlusion_debug_mesh_bounds", false);
+	// hyper-games #261 M1: stochastic omni + spot lights in the opaque pass (big-tile candidates,
+	// 2 picks per pixel, TAA denoise). Needs the depth pre-pass; camera views only. Experimental.
+	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights", false);
 	preserve_front_facing_when_mirrored = GLOBAL_GET("rendering/shading/overrides/preserve_front_facing_when_mirrored");
 
 	/* SCENE SHADER */
@@ -5930,6 +5970,13 @@ RenderForwardClustered::RenderForwardClustered() {
 	dlss_effect = memnew(RendererRD::DLSSEffect);
 	ss_effects = memnew(RendererRD::SSEffects);
 	hzb = memnew(RendererRD::HZB);
+	many_lights = memnew(RendererRD::ManyLights);
+	{
+		Vector<uint8_t> empty;
+		empty.resize(RendererRD::ManyLights::STRATA * RendererRD::ManyLights::SETS * RendererRD::ManyLights::ENTRY_SIZE);
+		memset(empty.ptrw(), 0xFF, empty.size()); // every slot EMPTY
+		many_lights_default_buffer = RD::get_singleton()->storage_buffer_create(empty.size(), empty);
+	}
 	gpu_cull = memnew(RendererRD::GPUOcclusionCull);
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -5944,6 +5991,14 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (hzb != nullptr) {
 		memdelete(hzb);
 		hzb = nullptr;
+	}
+	if (many_lights != nullptr) {
+		memdelete(many_lights);
+		many_lights = nullptr;
+	}
+	if (many_lights_default_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(many_lights_default_buffer);
+		many_lights_default_buffer = RID();
 	}
 	if (gpu_cull != nullptr) {
 		memdelete(gpu_cull);

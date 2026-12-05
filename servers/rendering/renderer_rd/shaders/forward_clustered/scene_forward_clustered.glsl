@@ -2805,6 +2805,129 @@ void fragment_shader(in SceneData scene_data) {
 	}
 
 #ifndef USE_VERTEX_LIGHTING
+	// hyper-games #261 M1: stochastic omni + spot lights. The tile's 16 candidates (one per
+	// stratum, with 1/p) give an unbiased estimate sum_s f(c_s) / p_s. Pick MANY_LIGHTS_SAMPLES of
+	// them in proportion to a cheap unshadowed estimate p_hat_s of f(c_s) / p_s and shade only
+	// those, each weighted by 1 / (MANY_LIGHTS_SAMPLES * q_s * p_s). p_hat_s > 0 wherever the light
+	// can reach this pixel (N.L is floored), so the estimate stays unbiased; TAA averages the noise.
+	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_MANY_LIGHTS)) {
+#define MANY_LIGHTS_SAMPLES 2u
+		uvec2 ml_pixel = uvec2(gl_FragCoord.xy);
+		uint ml_tiles_x = (uint(round(1.0 / scene_data.screen_pixel_size.x)) + MANY_LIGHTS_TILE_SIZE - 1u) / MANY_LIGHTS_TILE_SIZE;
+		uvec2 ml_tile = ml_pixel / MANY_LIGHTS_TILE_SIZE;
+		// PCG hash of pixel + frame (a linear seed showed diagonal stripes).
+		uint ml_rng = ml_pixel.x + ml_pixel.y * 65536u + scene_data.frame_number * 0x9E3779B9u;
+		ml_rng = ml_rng * 747796405u + 2891336453u;
+		ml_rng = ((ml_rng >> ((ml_rng >> 28u) + 4u)) ^ ml_rng) * 277803737u;
+		ml_rng = (ml_rng >> 22u) ^ ml_rng;
+		// One of the tile's independent candidate sets, uniformly at random: still unbiased.
+		uint ml_set = ml_rng & (MANY_LIGHTS_SETS - 1u);
+		uint ml_base = ((ml_tile.y * ml_tiles_x + ml_tile.x) * MANY_LIGHTS_SETS + ml_set) * MANY_LIGHTS_STRATA;
+		ml_rng |= 1u;
+
+		float ml_p_hat[MANY_LIGHTS_STRATA];
+		float ml_total = 0.0;
+		for (uint s = 0u; s < MANY_LIGHTS_STRATA; s++) {
+			uvec2 c = many_lights_candidates.data[ml_base + s];
+			float p_hat = 0.0;
+			if (c.x != MANY_LIGHTS_EMPTY) {
+				uint li = c.x & ~MANY_LIGHTS_SPOT_BIT;
+				bool is_spot = (c.x & MANY_LIGHTS_SPOT_BIT) != 0u;
+				vec3 lpos = is_spot ? spot_lights.data[li].position : omni_lights.data[li].position;
+				float inv_radius = is_spot ? spot_lights.data[li].inv_radius : omni_lights.data[li].inv_radius;
+				float decay = is_spot ? spot_lights.data[li].attenuation : omni_lights.data[li].attenuation;
+				vec3 lcol = is_spot ? spot_lights.data[li].color : omni_lights.data[li].color;
+				vec3 to_light = lpos - vertex;
+				float dist = length(to_light);
+				if (dist * inv_radius < 1.0) {
+					float ndl = max(dot(normal, to_light / max(dist, 0.0001)), 0.05);
+					p_hat = abs(dot(lcol, vec3(0.2126, 0.7152, 0.0722))) * many_lights_falloff(dist, inv_radius, decay) * ndl * uintBitsToFloat(c.y);
+				}
+			}
+			ml_p_hat[s] = p_hat;
+			ml_total += p_hat;
+		}
+
+		if (ml_total > 0.0) {
+			for (uint k = 0u; k < MANY_LIGHTS_SAMPLES; k++) {
+				ml_rng ^= ml_rng << 13u;
+				ml_rng ^= ml_rng >> 17u;
+				ml_rng ^= ml_rng << 5u;
+				float u = float(ml_rng >> 8u) * (1.0 / 16777216.0) * ml_total;
+				uint pick = 0u;
+				float acc = ml_p_hat[0];
+				while (pick + 1u < MANY_LIGHTS_STRATA && acc <= u) {
+					pick++;
+					acc += ml_p_hat[pick];
+				}
+				if (ml_p_hat[pick] <= 0.0) {
+					continue;
+				}
+				uvec2 c = many_lights_candidates.data[ml_base + pick];
+				uint light_index = c.x & ~MANY_LIGHTS_SPOT_BIT;
+				bool is_spot = (c.x & MANY_LIGHTS_SPOT_BIT) != 0u;
+				float weight = uintBitsToFloat(c.y) * ml_total / (ml_p_hat[pick] * float(MANY_LIGHTS_SAMPLES));
+
+				uint light_mask = is_spot ? spot_lights.data[light_index].mask : omni_lights.data[light_index].mask;
+				uint bake_mode = is_spot ? spot_lights.data[light_index].bake_mode : omni_lights.data[light_index].bake_mode;
+				if (!bool(light_mask & instances.data[instance_index].layer_mask)) {
+					continue;
+				}
+				if (bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+					continue;
+				}
+
+				vec3 sample_diffuse = vec3(0.0);
+				vec3 sample_specular = vec3(0.0);
+				if (is_spot) {
+					light_process_spot(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+						backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+						transmittance_color,
+						transmittance_depth,
+						transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+						rim,
+						rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+						clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+						binormal, tangent, anisotropy,
+#endif
+						sample_diffuse, sample_specular);
+				} else {
+					light_process_omni(light_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+						backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+						transmittance_color,
+						transmittance_depth,
+						transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+						rim,
+						rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+						clearcoat, clearcoat_roughness, geo_normal,
+#endif // LIGHT_CLEARCOAT_USED
+#ifdef LIGHT_ANISOTROPY_USED
+						binormal, tangent, anisotropy,
+#endif
+						sample_diffuse, sample_specular);
+				}
+				diffuse_light += sample_diffuse * weight;
+				direct_specular_light += sample_specular * weight;
+			}
+		}
+#undef MANY_LIGHTS_SAMPLES
+	} else {
 	{ //omni lights
 
 		uint cluster_omni_offset = cluster_offset;
@@ -2926,6 +3049,8 @@ void fragment_shader(in SceneData scene_data) {
 			}
 		}
 	}
+
+	} // hyper-games #261: end of the classic omni + spot loops
 
 	if (sc_cluster_has_area_light()) { // area lights
 

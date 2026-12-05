@@ -36,6 +36,7 @@
 #include "servers/rendering/renderer_rd/effects/dlss.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/hzb.h"
+#include "servers/rendering/renderer_rd/effects/many_lights.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
@@ -137,6 +138,10 @@ public:
 		};
 
 		RID render_sdfgi_uniform_set;
+
+		// hyper-games #261 M1: this viewport's big-tile light candidates (RendererRD::ManyLights).
+		RID many_lights_candidates;
+		uint32_t many_lights_candidates_size = 0;
 
 		void ensure_specular();
 		bool has_specular() const { return render_buffers->has_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_SPECULAR); }
@@ -893,6 +898,8 @@ protected:
 	RendererRD::DLSSEffect *dlss_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
 	RendererRD::HZB *hzb = nullptr; // hyper-games #259 S2
+	RendererRD::ManyLights *many_lights = nullptr; // hyper-games #261 M1
+	RID many_lights_default_buffer; // bound at set 1 binding 39 when a viewport has no candidates
 	RendererRD::GPUOcclusionCull *gpu_cull = nullptr; // hyper-games #259 S3
 	uint64_t gpu_cull_stats_frame = 0;
 	// hyper-games #259 S4b: when the last test found nothing hidden, skip the cull (early, HZB, late) and

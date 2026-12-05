@@ -1,0 +1,103 @@
+/**************************************************************************/
+/*  many_lights.cpp                                                       */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+#include "many_lights.h"
+
+#include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+
+using namespace RendererRD;
+
+ManyLights::ManyLights() {
+	Vector<String> modes;
+	modes.push_back("\n");
+	shader.initialize(modes);
+	shader_version = shader.version_create();
+	pipeline = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, 0));
+}
+
+ManyLights::~ManyLights() {
+	// The pipeline is owned by the shader version.
+	shader.version_free(shader_version);
+}
+
+Size2i ManyLights::tile_count(const Size2i &p_screen_size) {
+	return Size2i(Math::division_round_up(uint32_t(MAX(1, p_screen_size.width)), TILE_SIZE), Math::division_round_up(uint32_t(MAX(1, p_screen_size.height)), TILE_SIZE));
+}
+
+uint32_t ManyLights::buffer_size(const Size2i &p_screen_size) {
+	const Size2i tiles = tile_count(p_screen_size);
+	return uint32_t(tiles.width * tiles.height) * STRATA * SETS * ENTRY_SIZE;
+}
+
+void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+	ERR_FAIL_COND(p_depth.is_null() || p_candidates.is_null() || p_omni_lights.is_null() || p_spot_lights.is_null());
+
+	RID shader_rid = shader.version_get_shader(shader_version, 0);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_depth }));
+	RD::Uniform u_omni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_omni_lights);
+	RD::Uniform u_spot(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_spot_lights);
+	RD::Uniform u_out(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_candidates);
+
+	// Same reconstruction as the SSR effect: uv * 2 - 1 and raw depth through the
+	// inverse of the depth-corrected (Vulkan 0..1, flipped Y) projection.
+	Projection correction;
+	correction.set_depth_correction(true);
+	const Projection inv_projection = (correction * p_projection).inverse();
+
+	const Size2i tiles = tile_count(p_screen_size);
+
+	PushConstant push_constant = {};
+	MaterialStorage::store_camera(inv_projection, push_constant.inv_projection);
+	push_constant.screen_size[0] = p_screen_size.width;
+	push_constant.screen_size[1] = p_screen_size.height;
+	push_constant.tile_count[0] = tiles.width;
+	push_constant.tile_count[1] = tiles.height;
+	push_constant.omni_count = p_omni_count;
+	push_constant.spot_count = p_spot_count;
+	push_constant.frame = p_frame;
+
+	RD::get_singleton()->draw_command_begin_label("Many Lights Candidates");
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_omni, u_spot, u_out), 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
+	RD::get_singleton()->compute_list_dispatch(compute_list, tiles.width, tiles.height, 1);
+	RD::get_singleton()->compute_list_end();
+	RD::get_singleton()->draw_command_end_label();
+}

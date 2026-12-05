@@ -75,6 +75,7 @@ public:
 	bool material_uv2_mode = false;
 	float emissive_exposure_normalization = 0.0;
 	bool shadow_pass = false;
+	bool many_lights = false; // hyper-games #261: set by Forward+ when this frame's light candidates exist.
 
 	Size2 shadow_atlas_pixel_size;
 	Size2 directional_shadow_pixel_size;
@@ -117,6 +118,7 @@ private:
 		SCENE_DATA_FLAGS_USE_DEPTH_FOG = 1 << 9,
 		SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG = 1 << 10,
 		SCENE_DATA_FLAGS_DEBUG_VOLUMETRIC_FOG_TRANSMITTANCE = 1 << 11,
+		SCENE_DATA_FLAGS_USE_MANY_LIGHTS = 1 << 12, // hyper-games #261: stochastic omni/spot lights (Forward+).
 		SCENE_DATA_FLAGS_MAX
 	};
 
