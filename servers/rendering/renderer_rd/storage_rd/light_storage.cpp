@@ -811,10 +811,13 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 
 				light_data.size = 1.0 - Math::cos(Math::deg_to_rad(size)); //angle to cosine offset
 
-				light_data.shadow_opacity = (p_using_shadows && light->has_shadow_in(p_render_data->shadow_renderer))
+				// hyper-games fork: directional_shadow/enabled = false turns every sun shadow off,
+				// contact shadows included (renderer_scene_cull draws no cascades for it either).
+				const bool dir_shadows_enabled = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/directional_shadow/enabled");
+				light_data.shadow_opacity = (p_using_shadows && dir_shadows_enabled && light->has_shadow_in(p_render_data->shadow_renderer))
 						? light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY]
 						: 0.0;
-				light_data.sscs_index = (light->shadow && light->allow_contact_shadows)
+				light_data.sscs_index = (dir_shadows_enabled && light->shadow && light->allow_contact_shadows)
 						? directional_contact_shadows_count++
 						: 0xffffffff;
 
