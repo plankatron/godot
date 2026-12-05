@@ -922,7 +922,7 @@ protected:
 	RID many_lights_default_buffer; // bound at set 1 binding 39 when a viewport has no candidates
 	// hyper-games #261 M2: rendering/lights_and_shadows/stochastic_lights_half_res is on and this
 	// viewport can use it (one view, no MSAA).
-	bool _many_lights_half_res_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
+	bool _many_lights_half_res_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers, const RenderDataRD *p_render_data) const;
 	// hyper-games #261: rendering/lights_and_shadows/directional_shadow/ray_traced for this view (one
 	// view, MSAA off, ray queries, sun shadows on). Needs the depth + normal pre-pass.
 	bool _rt_sun_wanted(const Ref<RenderSceneBuffersRD> &p_render_buffers) const;
