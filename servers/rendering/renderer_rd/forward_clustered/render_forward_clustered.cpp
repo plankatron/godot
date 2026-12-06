@@ -3027,6 +3027,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			RENDER_TIMESTAMP("Many Lights Temporal");
 			many_lights->temporal(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_clamp, ml_dynamic_frames, ml_spatial_frames, ml_size, rb_data->many_lights_raw, rb_data->many_lights_history[ml_prev], rb_data->many_lights_history[ml_cur], p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, uint32_t(ml_frame), ml_reset, ml_max_frames);
 			rb_data->many_lights_history_index = ml_cur;
+			// #261 step 2c: 5x5 cross-bilateral filter of the accumulated history on low-history
+			// texels, written into the OTHER history buffer (temporal() has consumed it), which then
+			// becomes this frame's history: the opaque pass reads it and next frame reprojects it.
+			if (ml_spatial_frames > 1.0f && GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_spatial_filter")) {
+				RENDER_TIMESTAMP("Many Lights Spatial");
+				many_lights->spatial(rb_data->get_normal_roughness(), ml_spatial_frames, ml_size, rb_data->many_lights_history[ml_cur], rb_data->many_lights_history[ml_prev], uint32_t(ml_frame));
+				rb_data->many_lights_history_index = ml_prev;
+			}
 			rb_data->many_lights_last_frame = ml_frame;
 			rb_data->many_lights_history_valid = true;
 			many_lights_half_res_active = true;
@@ -6047,6 +6055,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	// mix in an edge-aware (view z) 3x3 mean of this frame's lighting, fully at 1 frame, fading
 	// to none at this count. 0 = off.
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_spatial_frames", PROPERTY_HINT_RANGE, "0,64,1"), 8);
+	// #261 step 2c: also run the separate 5x5 cross-bilateral (depth + normal) pass on the
+	// accumulated history for those texels; it feeds back into history.
+	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_spatial_filter", true);
 	// M2 debug view: lamp lighting replaced by the temporal pass's state (red = history reset,
 	// green = valid history footprint, blue = frames accumulated).
 	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_debug", false);
