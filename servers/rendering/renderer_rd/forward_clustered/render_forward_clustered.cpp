@@ -3020,8 +3020,11 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			const uint32_t ml_prev = rb_data->many_lights_history_index;
 			const uint32_t ml_cur = ml_prev ^ 1;
 			const float ml_max_frames = float(CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_history_frames"), 1, 64));
+			// #261 step 2: history clamp (sigmas; 0 = off) and the history cap on moving objects.
+			const float ml_clamp = GLOBAL_GET_CACHED(float, "rendering/lights_and_shadows/stochastic_lights_history_clamp");
+			const float ml_dynamic_frames = float(CLAMP(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_dynamic_history_frames"), 1, 64));
 			RENDER_TIMESTAMP("Many Lights Temporal");
-			many_lights->temporal(rb->get_depth_texture(0), ml_size, rb_data->many_lights_raw, rb_data->many_lights_history[ml_prev], rb_data->many_lights_history[ml_cur], p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, uint32_t(ml_frame), ml_reset, ml_max_frames);
+			many_lights->temporal(rb->get_depth_texture(0), rb_data->get_normal_roughness(), ml_clamp, ml_dynamic_frames, ml_size, rb_data->many_lights_raw, rb_data->many_lights_history[ml_prev], rb_data->many_lights_history[ml_cur], p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform, p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform, uint32_t(ml_frame), ml_reset, ml_max_frames);
 			rb_data->many_lights_history_index = ml_cur;
 			rb_data->many_lights_last_frame = ml_frame;
 			rb_data->many_lights_history_valid = true;
@@ -6037,6 +6040,8 @@ RenderForwardClustered::RenderForwardClustered() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_samples", PROPERTY_HINT_RANGE, "1,16,1"), 4);
 	// M2 temporal accumulation: at most this many frames are averaged (1 = no accumulation).
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_history_frames", PROPERTY_HINT_RANGE, "1,64,1"), 16);
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/stochastic_lights_history_clamp", PROPERTY_HINT_RANGE, "0,8,0.05"), 1.5);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_dynamic_history_frames", PROPERTY_HINT_RANGE, "1,64,1"), 4);
 	// M2 debug view: lamp lighting replaced by the temporal pass's state (red = history reset,
 	// green = valid history footprint, blue = frames accumulated).
 	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights_debug", false);
