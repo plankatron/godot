@@ -74,22 +74,36 @@ bool RenderForwardClustered::_many_lights_half_res_wanted(const Ref<RenderSceneB
 	if (many_lights == nullptr || !p_render_buffers.is_valid() || p_render_buffers->get_view_count() != 1 || p_render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED || !GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_half_res")) {
 		return false;
 	}
-	return _view_has_lamp(p_render_data);
+	const int min_lamps = MAX(1, GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_half_res_min_lamps"));
+	return _view_lamp_count(p_render_data, (uint32_t)min_lamps) >= (uint32_t)min_lamps;
 }
 
-// An omni or spot light among the view's culled lights: what the many-lights paths shade.
-bool RenderForwardClustered::_view_has_lamp(const RenderDataRD *p_render_data) const {
-	if (!p_render_data || !p_render_data->lights) {
+// Stochastic lights (#261 M1) only from stochastic_lights_min_lamps lamps in view: every pixel reads
+// all 16 candidate strata (light index mod 16) whatever the lamp count, while the classic cluster
+// loop only works where a lamp reaches, so with a few lamps the classic loop is cheaper.
+bool RenderForwardClustered::_many_lights_stochastic_wanted(const RenderDataRD *p_render_data) const {
+	if (!GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights")) {
 		return false;
 	}
+	const int min_lamps = MAX(1, GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_min_lamps"));
+	return _view_lamp_count(p_render_data, (uint32_t)min_lamps) >= (uint32_t)min_lamps;
+}
+
+// Omni + spot lights among the view's culled lights (what the many-lights paths shade), counted up
+// to p_cap (the caller only needs to know whether a threshold is reached).
+uint32_t RenderForwardClustered::_view_lamp_count(const RenderDataRD *p_render_data, uint32_t p_cap) const {
+	if (!p_render_data || !p_render_data->lights) {
+		return 0;
+	}
 	RendererRD::LightStorage *ls = RendererRD::LightStorage::get_singleton();
-	for (uint32_t li = 0; li < (uint32_t)p_render_data->lights->size(); li++) {
+	uint32_t count = 0;
+	for (uint32_t li = 0; li < (uint32_t)p_render_data->lights->size() && count < p_cap; li++) {
 		const RSE::LightType type = ls->light_get_type(ls->light_instance_get_base_light((*p_render_data->lights)[li]));
 		if (type == RSE::LIGHT_OMNI || type == RSE::LIGHT_SPOT) {
-			return true;
+			count++;
 		}
 	}
-	return false;
+	return count;
 }
 
 void RenderForwardClustered::RenderBufferDataForwardClustered::free_many_lights_half_res() {
@@ -2962,7 +2976,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rt_sun_active = true;
 		}
 	}
-	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (many_lights_half_res || (GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights") && _view_has_lamp(p_render_data)))) {
+	if (many_lights != nullptr && depth_pre_pass && rb.is_valid() && rb_data.is_valid() && !is_reflection_probe && rb->get_view_count() == 1 && (many_lights_half_res || _many_lights_stochastic_wanted(p_render_data))) {
 		RendererRD::LightStorage *ml_light_storage = RendererRD::LightStorage::get_singleton();
 		const Size2i ml_size = rb->get_internal_size();
 		const uint32_t ml_bytes = RendererRD::ManyLights::buffer_size(ml_size);
@@ -6008,6 +6022,11 @@ RenderForwardClustered::RenderForwardClustered() {
 	// hyper-games #261 M1: stochastic omni + spot lights in the opaque pass (big-tile candidates,
 	// 2 picks per pixel, TAA denoise). Needs the depth pre-pass; camera views only. Experimental.
 	GLOBAL_DEF("rendering/lights_and_shadows/stochastic_lights", false);
+	// Lamps (omni + spot) the view must hold before the stochastic / half-res paths run (#261).
+	// Stochastic vs classic, Mountain in-run A/B (RTX 2070, 1600x900; shaft/chamber/summit):
+	// 1 lamp +14..21 %, 2 lamps +7..10 %, 4 lamps +1.5..4 %, 8 lamps -5 %. So from 8.
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_min_lamps", PROPERTY_HINT_RANGE, "1,256,1"), 8);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_half_res_min_lamps", PROPERTY_HINT_RANGE, "1,256,1"), 1);
 	// hyper-games #261 M2 (MegaLights shape): shade the stochastic omni + spot lights at half
 	// resolution, demodulated, and let the opaque pass only read them. Needs the depth pre-pass,
 	// no MSAA, camera views only. Implies the candidates of stochastic_lights. Experimental.
