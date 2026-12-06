@@ -28,6 +28,8 @@
 #define TILE_SIZE 128u
 #define STRATA 16u
 #define SETS 4u
+#define SLABS 2u // per-tile depth slabs, see many_lights_candidates.glsl
+#define TILE_STRIDE (1u + SLABS * SETS * STRATA)
 #define EMPTY_SLOT 0xFFFFFFFFu
 #define SPOT_BIT 0x80000000u
 #define M_PI 3.14159265359
@@ -240,7 +242,9 @@ void main() {
 	uint rng = pcg(uint(fp.x) + uint(fp.y) * 65536u + params.frame * 0x9E3779B9u);
 	uvec2 tile = uvec2(fp) / TILE_SIZE;
 	uint set = rng & (SETS - 1u);
-	uint base = ((tile.y * params.tiles_x + tile.x) * SETS + set) * STRATA;
+	uint tile_base = (tile.y * params.tiles_x + tile.x) * TILE_STRIDE;
+	uint slab = -vertex.z > uintBitsToFloat(candidates.data[tile_base].x) ? 1u : 0u;
+	uint base = tile_base + 1u + (slab * SETS + set) * STRATA;
 	rng |= 1u;
 
 	float p_hat[STRATA];

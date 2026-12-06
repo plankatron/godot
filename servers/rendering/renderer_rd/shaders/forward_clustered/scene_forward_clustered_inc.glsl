@@ -532,6 +532,8 @@ vec3 get_energy_compensation(vec3 f0, float env) {
 #define MANY_LIGHTS_TILE_SIZE 128u
 #define MANY_LIGHTS_STRATA 16u
 #define MANY_LIGHTS_SETS 4u
+#define MANY_LIGHTS_SLABS 2u // per-tile depth slabs, see effects/many_lights_candidates.glsl
+#define MANY_LIGHTS_TILE_STRIDE (1u + MANY_LIGHTS_SLABS * MANY_LIGHTS_SETS * MANY_LIGHTS_STRATA)
 #define MANY_LIGHTS_EMPTY 0xFFFFFFFFu
 #define MANY_LIGHTS_SPOT_BIT 0x80000000u
 layout(set = 1, binding = 39, std430) restrict readonly buffer ManyLightsCandidates {

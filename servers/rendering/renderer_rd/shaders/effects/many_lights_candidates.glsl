@@ -19,10 +19,20 @@
 // direct light at any of its pixels, because p > 0 wherever f can be > 0. The
 // opaque pass then resamples 1..4 of these 16 per pixel (see scene_forward_clustered.glsl).
 // Spot cones are not used in the weight yet (conservative, only less efficient).
+//
+// DEPTH SLABS (hyper-games #261, the "tile squares"): a tile that covers a near wall AND the far
+// room got ONE AABB spanning both, so its picks went to lamps that light only the far part; a
+// near pixel then found few usable picks (p_hat 0) -> sparse speckle with hard tile edges. Each
+// tile is now split at the geometric mean of its nearest/farthest view distance into SLABS = 2
+// slabs, each with the AABB of its own pixels and its own candidates. Per tile: one header entry
+// (x = split distance, float bits) then SLABS x SETS x STRATA entries; a pixel picks its slab
+// from its own view distance.
 
 #define TILE_SIZE 128
 #define STRATA 16
 #define SETS 4 // independent candidate sets per tile; each pixel uses one at random (decorrelates the tile)
+#define SLABS 2
+#define TILE_STRIDE (1u + SLABS * SETS * STRATA)
 #define EMPTY_SLOT 0xFFFFFFFFu
 #define SPOT_BIT 0x80000000u
 
@@ -42,7 +52,8 @@ layout(set = 0, binding = 2, std430) restrict readonly buffer SpotLights {
 }
 spot_lights;
 
-// Per tile, SETS x STRATA entries (set-major) of uvec2(light | SPOT_BIT or EMPTY_SLOT, floatBitsToUint(1 / p)).
+// Per tile: header uvec2(floatBitsToUint(split view distance), 0), then SLABS x SETS x STRATA entries
+// (slab-major, then set) of uvec2(light | SPOT_BIT or EMPTY_SLOT, floatBitsToUint(1 / p)).
 layout(set = 0, binding = 3, std430) restrict writeonly buffer Candidates {
 	uvec2 data[];
 }
@@ -61,8 +72,11 @@ params;
 
 shared uint tile_depth_min; // reverse-Z: largest value = nearest
 shared uint tile_depth_max;
-shared vec3 tile_aabb_min;
-shared vec3 tile_aabb_max;
+shared float tile_split;
+shared uint slab_depth_min[SLABS];
+shared uint slab_depth_max[SLABS];
+shared vec3 slab_aabb_min[SLABS];
+shared vec3 slab_aabb_max[SLABS];
 
 uint hash(uint x) {
 	x ^= x >> 16;
@@ -93,8 +107,12 @@ float falloff(float distance, float inv_radius, float decay) {
 	return nd * pow(max(distance, 0.0001), -decay);
 }
 
-float light_weight(LightData light) {
-	vec3 closest = clamp(light.position, tile_aabb_min, tile_aabb_max);
+float view_distance(vec2 uv, float depth) {
+	return -view_position(uv, depth).z;
+}
+
+float light_weight(LightData light, uint slab) {
+	vec3 closest = clamp(light.position, slab_aabb_min[slab], slab_aabb_max[slab]);
 	float d = length(light.position - closest);
 	if (d * light.inv_radius >= 1.0) {
 		return 0.0;
@@ -111,6 +129,10 @@ void main() {
 	if (local == 0) {
 		tile_depth_min = floatBitsToUint(1.0);
 		tile_depth_max = 0u;
+	}
+	if (local < SLABS) {
+		slab_depth_min[local] = floatBitsToUint(1.0);
+		slab_depth_max[local] = 0u;
 	}
 	barrier();
 
@@ -139,12 +161,61 @@ void main() {
 	barrier();
 
 	const bool empty_tile = tile_depth_max == 0u;
+	const vec2 tile_center_uv = (vec2(tile_origin) + 0.5 * vec2(TILE_SIZE)) / vec2(params.screen_size);
 
-	if (local == 0 && !empty_tile) {
+	if (local == 0) {
+		float split = 0.0;
+		if (!empty_tile) {
+			float zn = max(view_distance(tile_center_uv, uintBitsToFloat(tile_depth_max)), 0.0001);
+			float zf = max(view_distance(tile_center_uv, uintBitsToFloat(tile_depth_min)), zn);
+			split = sqrt(zn * zf);
+		}
+		tile_split = split;
+		candidates.data[tile_index * TILE_STRIDE] = uvec2(floatBitsToUint(split), 0u);
+	}
+	barrier();
+
+	// 1b. Per-slab depth range: the same 8x8 blocks, each pixel binned by its view distance with the
+	// same rule the shading pixels use (slab 1 when farther than the split).
+	if (!empty_tile) {
+		uint smin[SLABS] = uint[](floatBitsToUint(1.0), floatBitsToUint(1.0));
+		uint smax[SLABS] = uint[](0u, 0u);
+		for (int y = 0; y < 8; y++) {
+			for (int x = 0; x < 8; x++) {
+				ivec2 p = block_origin + ivec2(x, y);
+				if (any(greaterThanEqual(p, params.screen_size))) {
+					continue;
+				}
+				float d = texelFetch(depth_buffer, p, 0).r;
+				if (d <= 0.0) {
+					continue;
+				}
+				vec2 uv = (vec2(p) + 0.5) / vec2(params.screen_size);
+				uint slab = view_distance(uv, d) > tile_split ? 1u : 0u;
+				uint bits = floatBitsToUint(d);
+				smin[slab] = min(smin[slab], bits);
+				smax[slab] = max(smax[slab], bits);
+			}
+		}
+		for (uint k = 0u; k < SLABS; k++) {
+			if (smax[k] != 0u) {
+				atomicMin(slab_depth_min[k], smin[k]);
+				atomicMax(slab_depth_max[k], smax[k]);
+			}
+		}
+	}
+	barrier();
+
+	// A slab with no pixels here still gets candidates, over the WHOLE tile's range: a shading pixel
+	// reconstructs its distance differently (interpolated vertex vs depth buffer), so on a wall facing
+	// the camera (near == far == split) it can land in the slab this pass found empty. Writing EMPTY
+	// there blacked out whole tile rows (START, measured 12-05).
+	if (local < SLABS && !empty_tile) {
+		const bool slab_empty = slab_depth_max[local] == 0u;
 		vec2 uv0 = vec2(tile_origin) / vec2(params.screen_size);
 		vec2 uv1 = vec2(min(tile_origin + TILE_SIZE, params.screen_size)) / vec2(params.screen_size);
-		float dn = uintBitsToFloat(tile_depth_max); // nearest
-		float df = uintBitsToFloat(tile_depth_min); // farthest
+		float dn = uintBitsToFloat(slab_empty ? tile_depth_max : slab_depth_max[local]); // nearest
+		float df = uintBitsToFloat(slab_empty ? tile_depth_min : slab_depth_min[local]); // farthest
 		vec3 lo = vec3(1e30);
 		vec3 hi = vec3(-1e30);
 		for (int i = 0; i < 8; i++) {
@@ -153,17 +224,18 @@ void main() {
 			lo = min(lo, v);
 			hi = max(hi, v);
 		}
-		tile_aabb_min = lo;
-		tile_aabb_max = hi;
+		slab_aabb_min[local] = lo;
+		slab_aabb_max[local] = hi;
 	}
 	barrier();
 
-	if (local >= STRATA * SETS) {
+	if (local >= SLABS * STRATA * SETS) {
 		return;
 	}
 	const uint stratum = local % STRATA;
+	const uint slab = local / (STRATA * SETS);
 
-	const uint out_index = tile_index * STRATA * SETS + local;
+	const uint out_index = tile_index * TILE_STRIDE + 1u + local;
 	if (empty_tile) {
 		candidates.data[out_index] = uvec2(EMPTY_SLOT, 0u);
 		return;
@@ -179,11 +251,11 @@ void main() {
 		float w;
 		uint encoded;
 		if (i < params.omni_count) {
-			w = light_weight(omni_lights.data[i]);
+			w = light_weight(omni_lights.data[i], slab);
 			encoded = i;
 		} else {
 			uint s = i - params.omni_count;
-			w = light_weight(spot_lights.data[s]);
+			w = light_weight(spot_lights.data[s], slab);
 			encoded = s | SPOT_BIT;
 		}
 		if (w <= 0.0) {
