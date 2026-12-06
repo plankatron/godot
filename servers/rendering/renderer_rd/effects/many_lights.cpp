@@ -264,7 +264,7 @@ void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size
 	RD::get_singleton()->draw_command_end_label();
 }
 
-void ManyLights::temporal(RID p_depth, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames) {
+void ManyLights::temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gamma, float p_dynamic_max_frames, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -289,6 +289,7 @@ void ManyLights::temporal(RID p_depth, Size2i p_screen_size, const RID *p_curren
 	RD::Uniform u_cur_dir(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ nearest_sampler, p_current[3] }));
 	RD::Uniform u_his_dir(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ nearest_sampler, p_history[3] }));
 	RD::Uniform u_out_dir(RD::UNIFORM_TYPE_IMAGE, 12, p_out[3]);
+	RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, Vector<RID>({ nearest_sampler, p_normal_roughness }));
 
 	// (uv * 2 - 1, raw depth) of this frame -> view -> world -> last frame's view -> last frame's clip.
 	Projection correction;
@@ -313,11 +314,13 @@ void ManyLights::temporal(RID p_depth, Size2i p_screen_size, const RID *p_curren
 	push_constant.max_frames = MAX(1.0f, p_max_frames);
 	push_constant.depth_tolerance = 0.05f;
 	push_constant.debug = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_debug") ? 1 : 0;
+	push_constant.clamp_gamma = MAX(0.0f, p_clamp_gamma);
+	push_constant.dynamic_max_frames = MAX(1.0f, p_dynamic_max_frames);
 
 	RD::get_singleton()->draw_command_begin_label("Many Lights Temporal");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, temporal_pipeline);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_cur_d, u_cur_s0, u_cur_s90, u_his_d, u_his_s0, u_his_s90, u_out_d, u_out_s0, u_out_s90, u_cur_dir, u_his_dir, u_out_dir), 0);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_cur_d, u_cur_s0, u_cur_s90, u_his_d, u_his_s0, u_his_s90, u_out_d, u_out_s0, u_out_s90, u_cur_dir, u_his_dir, u_out_dir, u_nr), 0);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(TemporalPushConstant));
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, half.width, half.height, 1);
 	RD::get_singleton()->compute_list_end();

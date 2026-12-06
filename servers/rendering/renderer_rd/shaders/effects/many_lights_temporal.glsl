@@ -10,6 +10,11 @@
 // does not match are dropped: disocclusion), and blend with an exponential moving average whose
 // weight follows the number of frames accumulated (1 / n, n capped at max_frames).
 // History lives in the alpha channels: diffuse.a = view z, spec_f90.a = frames accumulated.
+// HISTORY CLAMP (#261 step 2): the reprojection is camera-only, so where the lighting itself
+// changed (a moving object, its shadow, a light switched or moved) the history is wrong while
+// its depth still matches. History is clamped per channel to mean +- clamp_gamma * sigma of this
+// frame's 3x3 half-res neighbourhood, and pixels of moving objects (the pre-pass's DYNAMIC bit
+// in normal_roughness.a) keep at most dynamic_max_frames frames. clamp_gamma 0 = off.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -29,6 +34,8 @@ layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D out_spe
 layout(set = 0, binding = 10) uniform sampler2D current_direction;
 layout(set = 0, binding = 11) uniform sampler2D history_direction;
 layout(rgba16f, set = 0, binding = 12) uniform restrict writeonly image2D out_direction;
+// Full res; a > 0.5 = a DYNAMIC instance (scene_forward_clustered.glsl MODE_RENDER_NORMAL_ROUGHNESS).
+layout(set = 0, binding = 13) uniform sampler2D normal_roughness_buffer;
 
 layout(push_constant, std430) uniform Params {
 	mat4 reproject; // (this frame's uv * 2 - 1, raw depth, 1) -> last frame's clip space, homogeneous
@@ -42,8 +49,8 @@ layout(push_constant, std430) uniform Params {
 	float max_frames;
 	float depth_tolerance; // relative view-z mismatch that still counts as the same surface
 	uint debug; // 1: diffuse = (reset, valid footprint, frames / max_frames) * 4, no specular
-	uint pad0;
-	uint pad1;
+	float clamp_gamma; // history clamp width in neighbourhood sigmas; 0 = no clamp
+	float dynamic_max_frames; // history cap on pixels of moving objects (with the clamp on)
 	uint pad2;
 }
 params;
@@ -146,7 +153,45 @@ void main() {
 	hist_s90 /= wsum;
 	hist_dir /= wsum;
 	// A partly valid footprint carries proportionally less history.
-	float n = min(hist_n / wsum * min(wsum, 1.0), params.max_frames - 1.0) + 1.0;
+	float max_frames = params.max_frames;
+	if (params.clamp_gamma > 0.0) {
+		vec3 m1_d = vec3(0.0), m2_d = vec3(0.0);
+		vec3 m1_s0 = vec3(0.0), m2_s0 = vec3(0.0);
+		vec3 m1_s90 = vec3(0.0), m2_s90 = vec3(0.0);
+		float cnt = 0.0;
+		for (int y = -1; y <= 1; y++) {
+			for (int x = -1; x <= 1; x++) {
+				ivec2 q = clamp(hp + ivec2(x, y), ivec2(0), params.half_size - 1);
+				vec4 qd = texelFetch(current_diffuse, q, 0);
+				if (qd.a == 0.0) {
+					continue; // sky
+				}
+				vec3 q0 = texelFetch(current_spec_f0, q, 0).rgb;
+				vec3 q90 = texelFetch(current_spec_f90, q, 0).rgb;
+				m1_d += qd.rgb;
+				m2_d += qd.rgb * qd.rgb;
+				m1_s0 += q0;
+				m2_s0 += q0 * q0;
+				m1_s90 += q90;
+				m2_s90 += q90 * q90;
+				cnt += 1.0;
+			}
+		}
+		// cnt >= 1: this texel is not sky.
+		m1_d /= cnt;
+		m1_s0 /= cnt;
+		m1_s90 /= cnt;
+		vec3 g_d = params.clamp_gamma * sqrt(max(m2_d / cnt - m1_d * m1_d, vec3(0.0)));
+		vec3 g_s0 = params.clamp_gamma * sqrt(max(m2_s0 / cnt - m1_s0 * m1_s0, vec3(0.0)));
+		vec3 g_s90 = params.clamp_gamma * sqrt(max(m2_s90 / cnt - m1_s90 * m1_s90, vec3(0.0)));
+		hist_d = clamp(hist_d, m1_d - g_d, m1_d + g_d);
+		hist_s0 = clamp(hist_s0, m1_s0 - g_s0, m1_s0 + g_s0);
+		hist_s90 = clamp(hist_s90, m1_s90 - g_s90, m1_s90 + g_s90);
+		if (texelFetch(normal_roughness_buffer, fp, 0).a > 0.5) {
+			max_frames = min(max_frames, params.dynamic_max_frames);
+		}
+	}
+	float n = min(hist_n / wsum * min(wsum, 1.0), max_frames - 1.0) + 1.0;
 	float a = 1.0 / n;
 
 	imageStore(out_diffuse, hp, vec4(mix(hist_d, cur_d.rgb, a), cur_d.a));
