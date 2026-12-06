@@ -51,9 +51,68 @@ layout(push_constant, std430) uniform Params {
 	uint debug; // 1: diffuse = (reset, valid footprint, frames / max_frames) * 4, no specular
 	float clamp_gamma; // history clamp width in neighbourhood sigmas; 0 = no clamp
 	float dynamic_max_frames; // history cap on pixels of moving objects (with the clamp on)
-	uint pad2;
+	float spatial_frames; // texels with fewer frames mix in spatial_mean(); 0 = off (#261 step 2b)
 }
 params;
+
+// #261 step 2b, the grain on texels with little history (new surfaces, moving objects capped at
+// dynamic_max_frames): an edge-aware 3x3 mean of THIS frame's lighting. A neighbour's weight falls
+// linearly to 0 at a view-z difference of depth_tolerance (relative), so the mean does not cross
+// depth edges; sky texels (a == 0) are skipped. The centre always has weight 1.
+void spatial_mean(ivec2 hp, float cz, out vec3 d, out vec3 s0, out vec3 s90, out vec4 dir) {
+	d = vec3(0.0);
+	s0 = vec3(0.0);
+	s90 = vec3(0.0);
+	dir = vec4(0.0);
+	float ws = 0.0;
+	float tol = max(abs(cz) * params.depth_tolerance, 0.01);
+	for (int y = -1; y <= 1; y++) {
+		for (int x = -1; x <= 1; x++) {
+			ivec2 q = clamp(hp + ivec2(x, y), ivec2(0), params.half_size - 1);
+			vec4 qd = texelFetch(current_diffuse, q, 0);
+			if (qd.a == 0.0) {
+				continue;
+			}
+			float w = max(0.0, 1.0 - abs(qd.a - cz) / tol);
+			if (w <= 0.0) {
+				continue;
+			}
+			d += qd.rgb * w;
+			s0 += texelFetch(current_spec_f0, q, 0).rgb * w;
+			s90 += texelFetch(current_spec_f90, q, 0).rgb * w;
+			dir += texelFetch(current_direction, q, 0) * w;
+			ws += w;
+		}
+	}
+	d /= ws;
+	s0 /= ws;
+	s90 /= ws;
+	dir /= ws;
+}
+
+// How much of spatial_mean() replaces this frame's own value, for a texel that will hold n frames:
+// all of it at n = 1, none from n = spatial_frames on.
+float spatial_weight(float n) {
+	if (params.spatial_frames <= 1.0) {
+		return 0.0;
+	}
+	return clamp((params.spatial_frames - n) / (params.spatial_frames - 1.0), 0.0, 1.0);
+}
+
+// Replace this frame's lighting with its spatial mean by spatial_weight(n).
+void apply_spatial(ivec2 hp, float n, inout vec4 cur_d, inout vec3 cur_s0, inout vec3 cur_s90, inout vec4 cur_dir) {
+	float sw = spatial_weight(n);
+	if (sw <= 0.0) {
+		return;
+	}
+	vec3 md, m0, m90;
+	vec4 mdir;
+	spatial_mean(hp, cur_d.a, md, m0, m90, mdir);
+	cur_d.rgb = mix(cur_d.rgb, md, sw);
+	cur_s0 = mix(cur_s0, m0, sw);
+	cur_s90 = mix(cur_s90, m90, sw);
+	cur_dir = mix(cur_dir, mdir, sw);
+}
 
 void main() {
 	const ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
@@ -74,7 +133,10 @@ void main() {
 		return;
 	}
 	if (cur_d.a == 0.0 || params.reset != 0u) {
-		// Sky, or no usable history.
+		// Sky, or no usable history (1 frame: the full spatial mean, not on sky).
+		if (cur_d.a != 0.0) {
+			apply_spatial(hp, 1.0, cur_d, cur_s0, cur_s90, cur_dir);
+		}
 		imageStore(out_diffuse, hp, cur_d);
 		imageStore(out_spec_f0, hp, vec4(cur_s0, 0.0));
 		imageStore(out_spec_f90, hp, vec4(cur_s90, cur_d.a == 0.0 ? 0.0 : 1.0));
@@ -141,6 +203,8 @@ void main() {
 		return;
 	}
 	if (wsum < 0.01) {
+		// Disoccluded: 1 frame, the full spatial mean.
+		apply_spatial(hp, 1.0, cur_d, cur_s0, cur_s90, cur_dir);
 		imageStore(out_diffuse, hp, cur_d);
 		imageStore(out_spec_f0, hp, vec4(cur_s0, 0.0));
 		imageStore(out_spec_f90, hp, vec4(cur_s90, 1.0));
@@ -193,6 +257,8 @@ void main() {
 	}
 	float n = min(hist_n / wsum * min(wsum, 1.0), max_frames - 1.0) + 1.0;
 	float a = 1.0 / n;
+	// After the clamp (which measures the raw neighbourhood): a short history smooths this frame.
+	apply_spatial(hp, n, cur_d, cur_s0, cur_s90, cur_dir);
 
 	imageStore(out_diffuse, hp, vec4(mix(hist_d, cur_d.rgb, a), cur_d.a));
 	imageStore(out_spec_f0, hp, vec4(mix(hist_s0, cur_s0, a), 0.0));
