@@ -229,48 +229,48 @@ void main() {
 	}
 	barrier();
 
-	if (local >= SLABS * STRATA * SETS) {
-		return;
-	}
-	const uint stratum = local % STRATA;
-	const uint slab = local / (STRATA * SETS);
-
-	const uint out_index = tile_index * TILE_STRIDE + 1u + local;
 	if (empty_tile) {
-		candidates.data[out_index] = uvec2(EMPTY_SLOT, 0u);
+		for (uint e = local; e < SLABS * STRATA * SETS; e += 256u) {
+			candidates.data[tile_index * TILE_STRIDE + 1u + e] = uvec2(EMPTY_SLOT, 0u);
+		}
 		return;
 	}
 
-	// 2. One weighted pick per stratum over omni then spot lights (global index space).
-	uint rng = hash(tile_index * 0x9E3779B9u ^ hash(params.frame * STRATA * SETS + local));
+	// 2. One weighted pick per stratum over omni then spot lights (global index space). With
+	// SETS = 16 there are more entries (512) than threads (256): each thread fills every 256th.
 	const uint total = params.omni_count + params.spot_count;
-	float weight_sum = 0.0;
-	float picked_weight = 0.0;
-	uint picked = EMPTY_SLOT;
-	for (uint i = stratum; i < total; i += STRATA) {
-		float w;
-		uint encoded;
-		if (i < params.omni_count) {
-			w = light_weight(omni_lights.data[i], slab);
-			encoded = i;
+	for (uint e = local; e < SLABS * STRATA * SETS; e += 256u) {
+		const uint stratum = e % STRATA;
+		const uint slab = e / (STRATA * SETS);
+		const uint out_index = tile_index * TILE_STRIDE + 1u + e;
+		uint rng = hash(tile_index * 0x9E3779B9u ^ hash(params.frame * SLABS * STRATA * SETS + e));
+		float weight_sum = 0.0;
+		float picked_weight = 0.0;
+		uint picked = EMPTY_SLOT;
+		for (uint i = stratum; i < total; i += STRATA) {
+			float w;
+			uint encoded;
+			if (i < params.omni_count) {
+				w = light_weight(omni_lights.data[i], slab);
+				encoded = i;
+			} else {
+				uint s = i - params.omni_count;
+				w = light_weight(spot_lights.data[s], slab);
+				encoded = s | SPOT_BIT;
+			}
+			if (w <= 0.0) {
+				continue;
+			}
+			weight_sum += w;
+			if (random01(rng) * weight_sum < w) {
+				picked = encoded;
+				picked_weight = w;
+			}
+		}
+		if (picked == EMPTY_SLOT) {
+			candidates.data[out_index] = uvec2(EMPTY_SLOT, 0u);
 		} else {
-			uint s = i - params.omni_count;
-			w = light_weight(spot_lights.data[s], slab);
-			encoded = s | SPOT_BIT;
+			candidates.data[out_index] = uvec2(picked, floatBitsToUint(weight_sum / picked_weight));
 		}
-		if (w <= 0.0) {
-			continue;
-		}
-		weight_sum += w;
-		if (random01(rng) * weight_sum < w) {
-			picked = encoded;
-			picked_weight = w;
-		}
-	}
-
-	if (picked == EMPTY_SLOT) {
-		candidates.data[out_index] = uvec2(EMPTY_SLOT, 0u);
-	} else {
-		candidates.data[out_index] = uvec2(picked, floatBitsToUint(weight_sum / picked_weight));
 	}
 }
