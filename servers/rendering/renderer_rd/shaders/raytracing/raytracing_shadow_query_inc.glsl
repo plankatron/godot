@@ -31,10 +31,12 @@ bool ray_query_alpha_test(uint geometry_idx, uint primitive_id, vec2 candidate_b
 
 // Colored transmittance along the ray, 0 when an opaque caster is hit. Transparent casters tint the light
 // stochastically by coverage, so all candidates must be visited (no opaque traversal flags).
-vec3 ray_query_shadow_transmittance(vec3 origin, vec3 direction, float t_min, float t_max, uint mask, float lod, inout uint rng_state) {
+// extra_ray_flags: e.g. gl_RayFlagsCullFrontFacingTrianglesEXT on a surface-to-light ray, so only surfaces that
+// face the light occlude it, like a back-face-culled shadow map rendered from the light (#261).
+vec3 ray_query_shadow_transmittance_ex(vec3 origin, vec3 direction, float t_min, float t_max, uint mask, float lod, uint extra_ray_flags, inout uint rng_state) {
 	vec3 transmittance = vec3(1.0);
 	rayQueryEXT shadow_rq;
-	rayQueryInitializeEXT(shadow_rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsNoOpaqueEXT, mask, origin, t_min, direction, t_max);
+	rayQueryInitializeEXT(shadow_rq, tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsNoOpaqueEXT | extra_ray_flags, mask, origin, t_min, direction, t_max);
 
 	while (rayQueryProceedEXT(shadow_rq)) {
 		if (rayQueryGetIntersectionTypeEXT(shadow_rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT) {
@@ -63,4 +65,8 @@ vec3 ray_query_shadow_transmittance(vec3 origin, vec3 direction, float t_min, fl
 	}
 
 	return rayQueryGetIntersectionTypeEXT(shadow_rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? transmittance : vec3(0.0);
+}
+
+vec3 ray_query_shadow_transmittance(vec3 origin, vec3 direction, float t_min, float t_max, uint mask, float lod, inout uint rng_state) {
+	return ray_query_shadow_transmittance_ex(origin, direction, t_min, t_max, mask, lod, 0u, rng_state);
 }
