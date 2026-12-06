@@ -104,7 +104,7 @@ private:
 		uint32_t debug;
 		float clamp_gamma;
 		float dynamic_max_frames;
-		uint32_t pad;
+		float spatial_frames;
 	};
 	static_assert(sizeof(TemporalPushConstant) == 128);
 
@@ -156,8 +156,9 @@ public:
 	// M2: accumulate this frame's shade() output (p_current[4]: diffuse, spec f0, spec f90,
 	// direction) with last frame's accumulation (p_history[4], ignored when p_reset) into p_out[4]. Projections WITHOUT depth correction.
 	// p_normal_roughness: the pre-pass's (full res; a > 0.5 = moving object). p_clamp_gamma: history clamp
-	// width in neighbourhood sigmas (0 = off); p_dynamic_max_frames: history cap on moving objects.
-	void temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gamma, float p_dynamic_max_frames, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames);
+	// width in neighbourhood sigmas (0 = off); p_dynamic_max_frames: history cap on moving objects;
+	// p_spatial_frames: texels with fewer frames than this mix in an edge-aware 3x3 mean (0 = off).
+	void temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gamma, float p_dynamic_max_frames, float p_spatial_frames, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames);
 
 	// Ray-traced sun shadow: p_visibility (RG16F, p_screen_size; r = visibility) = the sun's visibility per pixel of
 	// the depth pre-pass (its normal is rebuilt from depth). p_to_sun: view-space unit direction toward the sun;

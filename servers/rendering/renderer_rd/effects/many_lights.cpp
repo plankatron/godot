@@ -264,7 +264,7 @@ void ManyLights::shade(RID p_depth, RID p_normal_roughness, Size2i p_screen_size
 	RD::get_singleton()->draw_command_end_label();
 }
 
-void ManyLights::temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gamma, float p_dynamic_max_frames, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames) {
+void ManyLights::temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gamma, float p_dynamic_max_frames, float p_spatial_frames, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -316,6 +316,7 @@ void ManyLights::temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gam
 	push_constant.debug = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lights_debug") ? 1 : 0;
 	push_constant.clamp_gamma = MAX(0.0f, p_clamp_gamma);
 	push_constant.dynamic_max_frames = MAX(1.0f, p_dynamic_max_frames);
+	push_constant.spatial_frames = MAX(0.0f, p_spatial_frames);
 
 	RD::get_singleton()->draw_command_begin_label("Many Lights Temporal");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
