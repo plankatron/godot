@@ -242,9 +242,9 @@ void main() {
 	uint rng = pcg(uint(fp.x) + uint(fp.y) * 65536u + params.frame * 0x9E3779B9u);
 	// Stochastic tile lookup: shift by up to TILE_SIZE / 2 each way (see many_lights_candidates.glsl).
 	uint jr = pcg(rng);
-	ivec2 jitter = ivec2(int(jr & 127u), int((jr >> 7u) & 127u)) - int(TILE_SIZE / 2u);
+	ivec2 tile_jitter = ivec2(int(jr & 127u), int((jr >> 7u) & 127u)) - int(TILE_SIZE / 2u);
 	ivec2 tile_count = (params.screen_size + int(TILE_SIZE) - 1) / int(TILE_SIZE);
-	uvec2 tile = uvec2(clamp((fp + jitter) / int(TILE_SIZE), ivec2(0), tile_count - 1));
+	uvec2 tile = uvec2(clamp((fp + tile_jitter) / int(TILE_SIZE), ivec2(0), tile_count - 1));
 	uint set = rng & (SETS - 1u);
 	uint tile_base = (tile.y * params.tiles_x + tile.x) * TILE_STRIDE;
 	uint slab = -vertex.z > uintBitsToFloat(candidates.data[tile_base].x) ? 1u : 0u;
