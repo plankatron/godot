@@ -2902,7 +2902,9 @@ void fragment_shader(in SceneData scene_data) {
 		ml_rng = (ml_rng >> 22u) ^ ml_rng;
 		// One of the tile's independent candidate sets, uniformly at random: still unbiased.
 		uint ml_set = ml_rng & (MANY_LIGHTS_SETS - 1u);
-		uint ml_base = ((ml_tile.y * ml_tiles_x + ml_tile.x) * MANY_LIGHTS_SETS + ml_set) * MANY_LIGHTS_STRATA;
+		uint ml_tile_base = (ml_tile.y * ml_tiles_x + ml_tile.x) * MANY_LIGHTS_TILE_STRIDE;
+		uint ml_slab = -vertex.z > uintBitsToFloat(many_lights_candidates.data[ml_tile_base].x) ? 1u : 0u;
+		uint ml_base = ml_tile_base + 1u + (ml_slab * MANY_LIGHTS_SETS + ml_set) * MANY_LIGHTS_STRATA;
 		ml_rng |= 1u;
 
 		float ml_p_hat[MANY_LIGHTS_STRATA];

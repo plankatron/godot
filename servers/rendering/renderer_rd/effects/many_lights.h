@@ -46,6 +46,7 @@ public:
 	static constexpr uint32_t TILE_SIZE = 128;
 	static constexpr uint32_t STRATA = 16;
 	static constexpr uint32_t SETS = 4; // independent candidate sets per tile
+	static constexpr uint32_t SLABS = 2; // per-tile depth slabs (+1 header entry per tile)
 	static constexpr uint32_t ENTRY_SIZE = 8; // uvec2
 
 	static Size2i tile_count(const Size2i &p_screen_size);

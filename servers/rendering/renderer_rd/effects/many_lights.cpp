@@ -157,7 +157,7 @@ Size2i ManyLights::tile_count(const Size2i &p_screen_size) {
 
 uint32_t ManyLights::buffer_size(const Size2i &p_screen_size) {
 	const Size2i tiles = tile_count(p_screen_size);
-	return uint32_t(tiles.width * tiles.height) * STRATA * SETS * ENTRY_SIZE;
+	return uint32_t(tiles.width * tiles.height) * (1 + SLABS * SETS * STRATA) * ENTRY_SIZE;
 }
 
 void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates) {
