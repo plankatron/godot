@@ -64,6 +64,10 @@ ManyLights::ManyLights() {
 	temporal_shader_version = temporal_shader.version_create();
 	temporal_pipeline = RD::get_singleton()->compute_pipeline_create(temporal_shader.version_get_shader(temporal_shader_version, 0));
 
+	spatial_shader.initialize(modes);
+	spatial_shader_version = spatial_shader.version_create();
+	spatial_pipeline = RD::get_singleton()->compute_pipeline_create(spatial_shader.version_get_shader(spatial_shader_version, 0));
+
 	if (RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY)) {
 		Vector<String> sun_modes;
 		sun_modes.push_back("\n");
@@ -89,6 +93,7 @@ ManyLights::~ManyLights() {
 		shade_rq_shader.version_free(shade_rq_shader_version);
 	}
 	temporal_shader.version_free(temporal_shader_version);
+	spatial_shader.version_free(spatial_shader_version);
 	if (sun_shader_version.is_valid()) {
 		sun_shader.version_free(sun_shader_version);
 	}
@@ -323,6 +328,50 @@ void ManyLights::temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gam
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, temporal_pipeline);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_cur_d, u_cur_s0, u_cur_s90, u_his_d, u_his_s0, u_his_s90, u_out_d, u_out_s0, u_out_s90, u_cur_dir, u_his_dir, u_out_dir, u_nr), 0);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(TemporalPushConstant));
+	RD::get_singleton()->compute_list_dispatch_threads(compute_list, half.width, half.height, 1);
+	RD::get_singleton()->compute_list_end();
+	RD::get_singleton()->draw_command_end_label();
+}
+
+void ManyLights::spatial(RID p_normal_roughness, float p_spatial_frames, Size2i p_screen_size, const RID *p_in, const RID *p_out, uint32_t p_frame) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+	ERR_FAIL_COND(p_normal_roughness.is_null());
+
+	RID shader_rid = spatial_shader.version_get_shader(spatial_shader_version, 0);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+
+	RD::Uniform u_nr(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_normal_roughness }));
+	RD::Uniform u_in_d(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_in[0] }));
+	RD::Uniform u_in_s0(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_in[1] }));
+	RD::Uniform u_in_s90(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest_sampler, p_in[2] }));
+	RD::Uniform u_in_dir(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_sampler, p_in[3] }));
+	RD::Uniform u_out_d(RD::UNIFORM_TYPE_IMAGE, 5, p_out[0]);
+	RD::Uniform u_out_s0(RD::UNIFORM_TYPE_IMAGE, 6, p_out[1]);
+	RD::Uniform u_out_s90(RD::UNIFORM_TYPE_IMAGE, 7, p_out[2]);
+	RD::Uniform u_out_dir(RD::UNIFORM_TYPE_IMAGE, 8, p_out[3]);
+
+	const Size2i half = half_size(p_screen_size);
+
+	SpatialPushConstant push_constant = {};
+	push_constant.screen_size[0] = p_screen_size.width;
+	push_constant.screen_size[1] = p_screen_size.height;
+	push_constant.half_size[0] = half.width;
+	push_constant.half_size[1] = half.height;
+	push_constant.frame = p_frame;
+	push_constant.spatial_frames = MAX(0.0f, p_spatial_frames);
+	push_constant.depth_tolerance = 0.05f; // as temporal()
+	push_constant.normal_power = 16.0f; // weight 0.5 at ~17 degrees
+
+	RD::get_singleton()->draw_command_begin_label("Many Lights Spatial");
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, spatial_pipeline);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_nr, u_in_d, u_in_s0, u_in_s90, u_in_dir, u_out_d, u_out_s0, u_out_s90, u_out_dir), 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SpatialPushConstant));
 	RD::get_singleton()->compute_list_dispatch_threads(compute_list, half.width, half.height, 1);
 	RD::get_singleton()->compute_list_end();
 	RD::get_singleton()->draw_command_end_label();

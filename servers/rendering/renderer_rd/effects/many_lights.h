@@ -33,6 +33,7 @@
 #include "core/math/projection.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_candidates.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_shade.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/many_lights_spatial.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/many_lights_temporal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/rt_sun_shadow.glsl.gen.h"
 
@@ -112,6 +113,21 @@ private:
 	RID temporal_shader_version;
 	RID temporal_pipeline;
 
+	// #261 step 2c: 5x5 cross-bilateral filter of the accumulated history on low-history texels.
+	struct SpatialPushConstant {
+		int32_t screen_size[2];
+		int32_t half_size[2];
+		uint32_t frame;
+		float spatial_frames;
+		float depth_tolerance;
+		float normal_power;
+	};
+	static_assert(sizeof(SpatialPushConstant) == 32);
+
+	ManyLightsSpatialShaderRD spatial_shader;
+	RID spatial_shader_version;
+	RID spatial_pipeline;
+
 	// hyper-games #261 (user 2026-12-05): the ray-traced sun shadow mask (rt_sun_shadow.glsl). Only on
 	// SUPPORTS_RAY_QUERY; its sets 1 and 2 have the layout of the ray-query shade shader's.
 	struct SunPushConstant {
@@ -158,6 +174,10 @@ public:
 	// p_normal_roughness: the pre-pass's (full res; a > 0.5 = moving object). p_clamp_gamma: history clamp
 	// width in neighbourhood sigmas (0 = off); p_dynamic_max_frames: history cap on moving objects;
 	// p_spatial_frames: texels with fewer frames than this mix in an edge-aware 3x3 mean (0 = off).
+	// #261 step 2c: filter the accumulated history p_in (temporal()'s output) into p_out (the
+	// other history buffer, which then becomes this frame's): 5x5 cross-bilateral on texels with
+	// fewer than p_spatial_frames frames, a copy elsewhere.
+	void spatial(RID p_normal_roughness, float p_spatial_frames, Size2i p_screen_size, const RID *p_in, const RID *p_out, uint32_t p_frame);
 	void temporal(RID p_depth, RID p_normal_roughness, float p_clamp_gamma, float p_dynamic_max_frames, float p_spatial_frames, Size2i p_screen_size, const RID *p_current, const RID *p_history, const RID *p_out, const Projection &p_projection, const Transform3D &p_cam_transform, const Projection &p_prev_projection, const Transform3D &p_prev_cam_transform, uint32_t p_frame, bool p_reset, float p_max_frames);
 
 	// Ray-traced sun shadow: p_visibility (RG16F, p_screen_size; r = visibility) = the sun's visibility per pixel of
