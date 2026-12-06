@@ -2894,7 +2894,6 @@ void fragment_shader(in SceneData scene_data) {
 #define MANY_LIGHTS_SAMPLES 2u
 		uvec2 ml_pixel = uvec2(gl_FragCoord.xy);
 		uint ml_tiles_x = (uint(round(1.0 / scene_data.screen_pixel_size.x)) + MANY_LIGHTS_TILE_SIZE - 1u) / MANY_LIGHTS_TILE_SIZE;
-		uvec2 ml_tile = ml_pixel / MANY_LIGHTS_TILE_SIZE;
 		// PCG hash of pixel + frame (a linear seed showed diagonal stripes).
 		uint ml_rng = ml_pixel.x + ml_pixel.y * 65536u + scene_data.frame_number * 0x9E3779B9u;
 		ml_rng = ml_rng * 747796405u + 2891336453u;
@@ -2902,6 +2901,13 @@ void fragment_shader(in SceneData scene_data) {
 		ml_rng = (ml_rng >> 22u) ^ ml_rng;
 		// One of the tile's independent candidate sets, uniformly at random: still unbiased.
 		uint ml_set = ml_rng & (MANY_LIGHTS_SETS - 1u);
+		// Stochastic tile lookup: shift by up to half a tile each way (effects/many_lights_candidates.glsl).
+		uint ml_jr = ml_rng * 747796405u + 2891336453u;
+		ml_jr = ((ml_jr >> ((ml_jr >> 28u) + 4u)) ^ ml_jr) * 277803737u;
+		ml_jr = (ml_jr >> 22u) ^ ml_jr;
+		ivec2 ml_jitter = ivec2(int(ml_jr & 127u), int((ml_jr >> 7u) & 127u)) - int(MANY_LIGHTS_TILE_SIZE / 2u);
+		uint ml_tiles_y = (uint(round(1.0 / scene_data.screen_pixel_size.y)) + MANY_LIGHTS_TILE_SIZE - 1u) / MANY_LIGHTS_TILE_SIZE;
+		uvec2 ml_tile = uvec2(clamp((ivec2(ml_pixel) + ml_jitter) / int(MANY_LIGHTS_TILE_SIZE), ivec2(0), ivec2(ml_tiles_x, ml_tiles_y) - 1));
 		uint ml_tile_base = (ml_tile.y * ml_tiles_x + ml_tile.x) * MANY_LIGHTS_TILE_STRIDE;
 		uint ml_slab = -vertex.z > uintBitsToFloat(many_lights_candidates.data[ml_tile_base].x) ? 1u : 0u;
 		uint ml_base = ml_tile_base + 1u + (ml_slab * MANY_LIGHTS_SETS + ml_set) * MANY_LIGHTS_STRATA;
