@@ -60,7 +60,7 @@ private:
 		uint32_t omni_count;
 		uint32_t spot_count;
 		uint32_t frame;
-		uint32_t pad;
+		uint32_t area_count;
 	};
 	static_assert(sizeof(PushConstant) == 96);
 
@@ -133,7 +133,9 @@ private:
 public:
 	// p_depth: single-sample depth (reverse-Z) of the finished pre-pass.
 	// p_projection: the camera projection WITHOUT depth correction (it is applied here).
-	void build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates);
+	// p_area_lights / p_area_count: area lights join the pool (encoded with AREA_BIT); pass 0 when the
+	// half-res shade pass reads the candidates (it has no area-light shading).
+	void build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, RID p_area_lights, uint32_t p_area_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates);
 
 	static Size2i half_size(const Size2i &p_screen_size) { return Size2i((p_screen_size.width + 1) / 2, (p_screen_size.height + 1) / 2); }
 

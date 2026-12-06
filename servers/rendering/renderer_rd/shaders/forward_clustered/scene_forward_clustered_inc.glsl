@@ -536,6 +536,7 @@ vec3 get_energy_compensation(vec3 f0, float env) {
 #define MANY_LIGHTS_TILE_STRIDE (1u + MANY_LIGHTS_SLABS * MANY_LIGHTS_SETS * MANY_LIGHTS_STRATA)
 #define MANY_LIGHTS_EMPTY 0xFFFFFFFFu
 #define MANY_LIGHTS_SPOT_BIT 0x80000000u
+#define MANY_LIGHTS_AREA_BIT 0x40000000u // area light (full-res stochastic only)
 layout(set = 1, binding = 39, std430) restrict readonly buffer ManyLightsCandidates {
 	uvec2 data[];
 }
