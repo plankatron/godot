@@ -123,7 +123,10 @@ float ray_shadow(LightData l, vec3 vertex, vec3 normal, vec3 L, float light_leng
 	if (t_max <= 0.001) {
 		return 1.0;
 	}
-	vec3 t = ray_query_shadow_transmittance(origin, direction, 0.001, t_max, rq_params.shadow_mask, RQ_ALPHA_LOD, rng);
+	// Front faces culled: only surfaces facing the light block it, as in the shadow atlas (rendered from the
+	// light with back faces culled). Quake rtlights sit inside or against their fixture brushes; without
+	// this the fixture shadows the lamp's own ceiling (START v1 ceiling 0.57 of the atlas, #261).
+	vec3 t = ray_query_shadow_transmittance_ex(origin, direction, 0.001, t_max, rq_params.shadow_mask, RQ_ALPHA_LOD, gl_RayFlagsCullFrontFacingTrianglesEXT, rng);
 	return mix(1.0, dot(t, vec3(0.2126, 0.7152, 0.0722)), l.rt_shadow_opacity);
 }
 #endif
