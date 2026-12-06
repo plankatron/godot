@@ -2988,7 +2988,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			rb_data->many_lights_candidates_size = ml_bytes;
 		}
 		RENDER_TIMESTAMP("Many Lights Candidates");
-		many_lights->build_candidates(rb->get_depth_texture(0), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_omni_light_count(), ml_light_storage->get_spot_light_buffer(), ml_light_storage->get_spot_light_count(), p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, rb_data->many_lights_candidates);
+		// Area lights join the pool only for the full-res path (the half-res shade pass has no area-light
+		// shading; there the opaque pass keeps their cluster loop).
+		const uint32_t ml_area_count = many_lights_half_res ? 0u : ml_light_storage->get_area_light_count();
+		many_lights->build_candidates(rb->get_depth_texture(0), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_omni_light_count(), ml_light_storage->get_spot_light_buffer(), ml_light_storage->get_spot_light_count(), ml_light_storage->get_area_light_buffer(), ml_area_count, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, rb_data->many_lights_candidates);
 		many_lights_active = true;
 
 		if (many_lights_half_res) {

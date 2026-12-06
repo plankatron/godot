@@ -2918,7 +2918,52 @@ void fragment_shader(in SceneData scene_data) {
 		for (uint s = 0u; s < MANY_LIGHTS_STRATA; s++) {
 			uvec2 c = many_lights_candidates.data[ml_base + s];
 			float p_hat = 0.0;
-			if (c.x != MANY_LIGHTS_EMPTY) {
+			if (c.x != MANY_LIGHTS_EMPTY && (c.x & MANY_LIGHTS_AREA_BIT) != 0u) {
+				// Area light: luminance * falloff(d) * min(d^2, A / pi) at the rectangle's closest point
+				// (effects/many_lights_candidates.glsl), times a floored N.L toward that point.
+				uint ai = c.x & ~MANY_LIGHTS_AREA_BIT;
+				vec3 aw = area_lights.data[ai].area_width;
+				vec3 ah = area_lights.data[ai].area_height;
+				vec3 to_vert = vertex - area_lights.data[ai].position;
+				float a_len = length(aw);
+				float b_len = length(ah);
+				if (a_len > 0.0 && b_len > 0.0 && dot(area_lights.data[ai].direction, to_vert) > 0.0) {
+					vec3 ad = aw / a_len;
+					vec3 bd = ah / b_len;
+					vec2 local = vec2(dot(to_vert, ad), dot(to_vert, bd));
+					vec2 cl = clamp(local, -0.5 * vec2(a_len, b_len), 0.5 * vec2(a_len, b_len));
+					vec3 to_light = area_lights.data[ai].position + ad * cl.x + bd * cl.y - vertex;
+					float dist = length(to_light);
+					if (dist * area_lights.data[ai].inv_radius < 1.0) {
+						float dc = max(dist, 0.0001);
+						// Horizon: a rectangle wholly below this surface's plane gives the LTC integral 0
+						// (diffuse and specular clip to the horizon), so p_hat 0 there is unbiased. The
+						// 0.05 floor on such panels wasted ~20 % of the picks on START (12-06).
+						float ndl = dot(normal, to_light / dc);
+						vec3 rel = area_lights.data[ai].position - vertex;
+						for (int k = 0; k < 4; k++) {
+							vec3 corner = rel + aw * ((k & 1) != 0 ? 0.5 : -0.5) + ah * ((k & 2) != 0 ? 0.5 : -0.5);
+							ndl = max(ndl, dot(normal, normalize(corner)));
+						}
+#if defined(LIGHT_BACKLIGHT_USED) || defined(LIGHT_TRANSMITTANCE_USED)
+						ndl = max(ndl, 0.05); // light through the surface
+#else
+						ndl = ndl > 0.0 ? max(ndl, 0.05) : 0.0;
+#endif
+						// Textured panels (Quake sky): the texture colour near the closest point, as
+						// light_process_area()'s isotropic colour. Untextured, the score assumed a white panel and
+						// most picks landed on dark sky (START v2: 20 % black pixels, 12-06).
+						vec3 acol = area_lights.data[ai].color;
+						if (area_lights.data[ai].projector_rect != vec4(0.0)) {
+							float alod = log(2048.0 * dc / sqrt(a_len * b_len)) / log(3.0);
+							vec2 auv = (cl + 0.5 * vec2(a_len, b_len)) / vec2(a_len, b_len);
+							// Floored: a black texel here does not make the whole panel dark (p_hat must stay > 0).
+							acol *= max(fetch_ltc_lod(vec2(1.0) - auv, area_lights.data[ai].projector_rect, alod, area_lights.data[ai].cone_angle, area_light_atlas, SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(0.02));
+						}
+						p_hat = abs(dot(acol, vec3(0.2126, 0.7152, 0.0722))) * many_lights_falloff(dc, area_lights.data[ai].inv_radius, area_lights.data[ai].attenuation) * min(dc * dc, a_len * b_len * (1.0 / M_PI)) * ndl * uintBitsToFloat(c.y);
+					}
+				}
+			} else if (c.x != MANY_LIGHTS_EMPTY) {
 				uint li = c.x & ~MANY_LIGHTS_SPOT_BIT;
 				bool is_spot = (c.x & MANY_LIGHTS_SPOT_BIT) != 0u;
 				vec3 lpos = is_spot ? spot_lights.data[li].position : omni_lights.data[li].position;
@@ -2952,9 +2997,43 @@ void fragment_shader(in SceneData scene_data) {
 					continue;
 				}
 				uvec2 c = many_lights_candidates.data[ml_base + pick];
+				float weight = uintBitsToFloat(c.y) * ml_total / (ml_p_hat[pick] * float(MANY_LIGHTS_SAMPLES));
+				if ((c.x & MANY_LIGHTS_AREA_BIT) != 0u) {
+					uint area_index = c.x & ~MANY_LIGHTS_AREA_BIT;
+					if (!bool(area_lights.data[area_index].mask & instances.data[instance_index].layer_mask)) {
+						continue;
+					}
+					if (area_lights.data[area_index].bake_mode == LIGHT_BAKE_STATIC && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+						continue;
+					}
+					vec3 area_diffuse = vec3(0.0);
+					vec3 area_specular = vec3(0.0);
+					light_process_area(area_index, vertex, view, normal, vertex_ddx, vertex_ddy, f0, roughness, metallic, scene_data.taa_frame_count, albedo, alpha, screen_uv, energy_compensation,
+#ifdef LIGHT_BACKLIGHT_USED
+							backlight,
+#endif
+#ifdef LIGHT_TRANSMITTANCE_USED
+							transmittance_color,
+							transmittance_depth,
+							transmittance_boost,
+#endif
+#ifdef LIGHT_RIM_USED
+							rim,
+							rim_tint,
+#endif
+#ifdef LIGHT_CLEARCOAT_USED
+							clearcoat, clearcoat_roughness, geo_normal,
+#endif
+#ifdef LIGHT_ANISOTROPY_USED
+							binormal, tangent, anisotropy,
+#endif
+							area_diffuse, area_specular);
+					diffuse_light += area_diffuse * weight;
+					direct_specular_light += area_specular * weight;
+					continue;
+				}
 				uint light_index = c.x & ~MANY_LIGHTS_SPOT_BIT;
 				bool is_spot = (c.x & MANY_LIGHTS_SPOT_BIT) != 0u;
-				float weight = uintBitsToFloat(c.y) * ml_total / (ml_p_hat[pick] * float(MANY_LIGHTS_SAMPLES));
 
 				uint light_mask = is_spot ? spot_lights.data[light_index].mask : omni_lights.data[light_index].mask;
 				uint bake_mode = is_spot ? spot_lights.data[light_index].bake_mode : omni_lights.data[light_index].bake_mode;
@@ -3140,7 +3219,8 @@ void fragment_shader(in SceneData scene_data) {
 
 	} // hyper-games #261: end of the classic omni + spot loops
 
-	if (sc_cluster_has_area_light()) { // area lights
+	// Full-res stochastic lights pick area lights with the lamps (#261), so their cluster loop is skipped.
+	if (sc_cluster_has_area_light() && !bool(scene_data.flags & SCENE_DATA_FLAGS_USE_MANY_LIGHTS)) { // area lights
 
 		uint cluster_area_offset = cluster_offset + implementation_data.cluster_type_size * 2;
 

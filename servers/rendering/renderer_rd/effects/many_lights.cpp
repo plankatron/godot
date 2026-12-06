@@ -160,12 +160,12 @@ uint32_t ManyLights::buffer_size(const Size2i &p_screen_size) {
 	return uint32_t(tiles.width * tiles.height) * (1 + SLABS * SETS * STRATA) * ENTRY_SIZE;
 }
 
-void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates) {
+void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, RID p_area_lights, uint32_t p_area_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
-	ERR_FAIL_COND(p_depth.is_null() || p_candidates.is_null() || p_omni_lights.is_null() || p_spot_lights.is_null());
+	ERR_FAIL_COND(p_depth.is_null() || p_candidates.is_null() || p_omni_lights.is_null() || p_spot_lights.is_null() || p_area_lights.is_null());
 
 	RID shader_rid = shader.version_get_shader(shader_version, 0);
 	ERR_FAIL_COND(shader_rid.is_null());
@@ -176,6 +176,7 @@ void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_
 	RD::Uniform u_omni(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_omni_lights);
 	RD::Uniform u_spot(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_spot_lights);
 	RD::Uniform u_out(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_candidates);
+	RD::Uniform u_area(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_area_lights);
 
 	// Same reconstruction as the SSR effect: uv * 2 - 1 and raw depth through the
 	// inverse of the depth-corrected (Vulkan 0..1, flipped Y) projection.
@@ -194,11 +195,12 @@ void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_
 	push_constant.omni_count = p_omni_count;
 	push_constant.spot_count = p_spot_count;
 	push_constant.frame = p_frame;
+	push_constant.area_count = p_area_count;
 
 	RD::get_singleton()->draw_command_begin_label("Many Lights Candidates");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipeline);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_omni, u_spot, u_out), 0);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_depth, u_omni, u_spot, u_out, u_area), 0);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(PushConstant));
 	RD::get_singleton()->compute_list_dispatch(compute_list, tiles.width, tiles.height, 1);
 	RD::get_singleton()->compute_list_end();

@@ -878,6 +878,7 @@ public:
 	uint32_t get_omni_light_count() const { return omni_light_count; } // hyper-games #261
 	uint32_t get_spot_light_count() const { return spot_light_count; }
 	RID get_area_light_buffer() { return area_light_buffer; }
+	uint32_t get_area_light_count() const { return area_light_count; } // hyper-games #261
 	RID get_directional_light_buffer() { return directional_light_buffer; }
 	uint32_t get_max_directional_lights() { return max_directional_lights; }
 	uint32_t get_directional_light_blend_splits(uint32_t p_directional_light_count) const {
