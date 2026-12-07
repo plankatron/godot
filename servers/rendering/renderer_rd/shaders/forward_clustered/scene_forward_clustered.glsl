@@ -2915,6 +2915,8 @@ void fragment_shader(in SceneData scene_data) {
 
 		float ml_p_hat[MANY_LIGHTS_STRATA];
 		float ml_total = 0.0;
+		uint ml_best = 0u;
+		float ml_best_p = 0.0;
 		for (uint s = 0u; s < MANY_LIGHTS_STRATA; s++) {
 			uvec2 c = many_lights_candidates.data[ml_base + s];
 			float p_hat = 0.0;
@@ -2979,25 +2981,47 @@ void fragment_shader(in SceneData scene_data) {
 			}
 			ml_p_hat[s] = p_hat;
 			ml_total += p_hat;
+			if (p_hat > ml_best_p) {
+				ml_best_p = p_hat;
+				ml_best = s;
+			}
 		}
 
+		// Sample 0 is DETERMINISTIC: the stratum with the largest p_hat, shaded with its own
+		// 1/p -- it is one exact term of the sum, so it adds no noise. Sample 1 picks one of the
+		// OTHER strata by p_hat, weighted by 1/p * rest / p_hat. Still unbiased; the dominant
+		// lamp, which made the per-pixel variance, is now exact (#261 tile/grain).
+		float ml_rest = ml_total - ml_best_p;
 		if (ml_total > 0.0) {
 			for (uint k = 0u; k < MANY_LIGHTS_SAMPLES; k++) {
-				ml_rng ^= ml_rng << 13u;
-				ml_rng ^= ml_rng >> 17u;
-				ml_rng ^= ml_rng << 5u;
-				float u = float(ml_rng >> 8u) * (1.0 / 16777216.0) * ml_total;
-				uint pick = 0u;
-				float acc = ml_p_hat[0];
-				while (pick + 1u < MANY_LIGHTS_STRATA && acc <= u) {
-					pick++;
-					acc += ml_p_hat[pick];
-				}
-				if (ml_p_hat[pick] <= 0.0) {
-					continue;
+				uint pick = ml_best;
+				float weight;
+				if (k == 0u) {
+					weight = uintBitsToFloat(many_lights_candidates.data[ml_base + pick].y);
+				} else {
+					if (ml_rest <= 0.0) {
+						break;
+					}
+					ml_rng ^= ml_rng << 13u;
+					ml_rng ^= ml_rng >> 17u;
+					ml_rng ^= ml_rng << 5u;
+					float u = float(ml_rng >> 8u) * (1.0 / 16777216.0) * ml_rest;
+					float acc = 0.0;
+					float pick_p = 0.0;
+					for (uint s = 0u; s < MANY_LIGHTS_STRATA; s++) {
+						float ps = s == ml_best ? 0.0 : ml_p_hat[s];
+						if (ps > 0.0 && acc <= u) {
+							pick = s;
+							pick_p = ps;
+						}
+						acc += ps;
+					}
+					if (pick_p <= 0.0) {
+						continue;
+					}
+					weight = uintBitsToFloat(many_lights_candidates.data[ml_base + pick].y) * ml_rest / pick_p;
 				}
 				uvec2 c = many_lights_candidates.data[ml_base + pick];
-				float weight = uintBitsToFloat(c.y) * ml_total / (ml_p_hat[pick] * float(MANY_LIGHTS_SAMPLES));
 				if ((c.x & MANY_LIGHTS_AREA_BIT) != 0u) {
 					uint area_index = c.x & ~MANY_LIGHTS_AREA_BIT;
 					if (!bool(area_lights.data[area_index].mask & instances.data[instance_index].layer_mask)) {
