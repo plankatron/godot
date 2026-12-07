@@ -62,8 +62,10 @@ private:
 		uint32_t spot_count;
 		uint32_t frame;
 		uint32_t area_count;
+		uint32_t fixed_lamps; // strongest lamps per slab that are never sampled (0 = off, max 8)
+		uint32_t pad[3];
 	};
-	static_assert(sizeof(PushConstant) == 96);
+	static_assert(sizeof(PushConstant) == 112);
 
 	ManyLightsCandidatesShaderRD shader;
 	RID shader_version;
@@ -153,7 +155,7 @@ public:
 	// p_projection: the camera projection WITHOUT depth correction (it is applied here).
 	// p_area_lights / p_area_count: area lights join the pool (encoded with AREA_BIT); pass 0 when the
 	// half-res shade pass reads the candidates (it has no area-light shading).
-	void build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, RID p_area_lights, uint32_t p_area_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates);
+	void build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, RID p_area_lights, uint32_t p_area_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates, uint32_t p_fixed_lamps = 4);
 
 	static Size2i half_size(const Size2i &p_screen_size) { return Size2i((p_screen_size.width + 1) / 2, (p_screen_size.height + 1) / 2); }
 

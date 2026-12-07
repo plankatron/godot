@@ -82,6 +82,10 @@ layout(push_constant, std430) uniform Params {
 	uint spot_count;
 	uint frame;
 	uint area_count;
+	uint fixed_lamps; // 0..FIXED: how many of the FIXED best are used
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -92,6 +96,22 @@ shared uint slab_depth_min[SLABS];
 shared uint slab_depth_max[SLABS];
 shared vec3 slab_aabb_min[SLABS];
 shared vec3 slab_aabb_max[SLABS];
+
+// FIXED LAMPS (hyper-games #261, 12-06, the "tile popping"): the lamp that dominates a nearby wall
+// (a torch on a pillar) was just one entry in a weighted stratum, so it was IN a set only some
+// frames and then counted with a large 1 / p: the whole tile (all pixels using that set) flashed
+// together, even with a still camera. The fix HypeHype and RTXDI point to: the strongest lamps
+// are not sampled at all. Each slab scores every lamp at 256 real surface points (one per 8x8
+// block: luminance x falloff, summed), and its FIXED best become the first entries of EVERY set
+// with 1 / p = 1. The other strata sample the remaining lamps as before (weights at the AABB,
+// unchanged). Deterministic in a still frame, and still unbiased: each lamp is either always a
+// candidate (p = 1) or sampled with its own 1 / p, never both.
+#define FIXED 8u
+#define MAX_SCORED 512u // lamps beyond this are only ever sampled
+shared vec4 score_point[256]; // view position, w = slab (or -1: no surface)
+shared float lamp_score[SLABS * MAX_SCORED];
+shared uint fixed_lamp[SLABS * FIXED];
+shared uint fixed_count[SLABS];
 
 uint hash(uint x) {
 	x ^= x >> 16;
@@ -276,9 +296,84 @@ void main() {
 		return;
 	}
 
+	const uint lamps = params.omni_count + params.spot_count;
+
+	// 1c. Score points: the centre pixel of this thread's 8x8 block.
+	{
+		ivec2 p = block_origin + ivec2(4);
+		vec4 sp = vec4(0.0, 0.0, 0.0, -1.0);
+		if (all(lessThan(p, params.screen_size))) {
+			float d = texelFetch(depth_buffer, p, 0).r;
+			if (d > 0.0) {
+				vec2 uv = (vec2(p) + 0.5) / vec2(params.screen_size);
+				vec3 v = view_position(uv, d);
+				sp = vec4(v, -v.z > tile_split ? 1.0 : 0.0);
+			}
+		}
+		score_point[local] = sp;
+	}
+	barrier();
+
+	// 1d. Each thread scores lamps local, local + 256 at every point of each slab.
+	for (uint i = local; i < min(lamps, MAX_SCORED); i += 256u) {
+		LightData light = i < params.omni_count ? omni_lights.data[i] : spot_lights.data[i - params.omni_count];
+		float luminance = abs(dot(light.color, vec3(0.2126, 0.7152, 0.0722)));
+		float s0 = 0.0;
+		float s1 = 0.0;
+		for (uint k = 0u; k < 256u; k++) {
+			vec4 sp = score_point[k];
+			if (sp.w < 0.0) {
+				continue;
+			}
+			float d = length(light.position - sp.xyz);
+			if (d * light.inv_radius >= 1.0) {
+				continue;
+			}
+			float c = falloff(d, light.inv_radius, light.attenuation);
+			if (sp.w > 0.5) {
+				s1 += c;
+			} else {
+				s0 += c;
+			}
+		}
+		lamp_score[i] = luminance * s0;
+		lamp_score[MAX_SCORED + i] = luminance * s1;
+	}
+	barrier();
+
+	// 1e. The FIXED best per slab (one thread per slab; insertion into a list of FIXED).
+	if (local < SLABS) {
+		float best_score[FIXED];
+		uint best[FIXED];
+		for (uint f = 0u; f < FIXED; f++) {
+			best_score[f] = 0.0;
+			best[f] = EMPTY_SLOT;
+		}
+		for (uint i = 0u; i < min(lamps, MAX_SCORED); i++) {
+			float s = lamp_score[local * MAX_SCORED + i];
+			if (s <= best_score[FIXED - 1u]) {
+				continue;
+			}
+			uint f = FIXED - 1u;
+			while (f > 0u && s > best_score[f - 1u]) {
+				best_score[f] = best_score[f - 1u];
+				best[f] = best[f - 1u];
+				f--;
+			}
+			best_score[f] = s;
+			best[f] = i;
+		}
+		uint n = 0u;
+		for (uint f = 0u; f < FIXED; f++) {
+			fixed_lamp[local * FIXED + f] = best[f];
+			n += best[f] != EMPTY_SLOT ? 1u : 0u;
+		}
+		fixed_count[local] = min(n, params.fixed_lamps);
+	}
+	barrier();
+
 	// 2. One weighted pick per stratum over omni then spot lights (global index space). With
 	// SETS = 16 there are more entries (512) than threads (256): each thread fills every 256th.
-	const uint lamps = params.omni_count + params.spot_count;
 	const uint total = lamps + params.area_count;
 	// Area lights get their own AREA_STRATA strata (when there are any): mixed in with the lamps, the
 	// big sky panels reach every tile, won most strata and left the lamps few picks, each with a huge
@@ -289,15 +384,33 @@ void main() {
 		const uint stratum = e % STRATA;
 		const uint slab = e / (STRATA * SETS);
 		const uint out_index = tile_index * TILE_STRIDE + 1u + e;
+		const uint nfixed = fixed_count[slab];
+		if (stratum < nfixed) {
+			// A fixed lamp: in every set, always, 1 / p = 1.
+			uint i = fixed_lamp[slab * FIXED + stratum];
+			uint encoded = i < params.omni_count ? i : ((i - params.omni_count) | SPOT_BIT);
+			candidates.data[out_index] = uvec2(encoded, floatBitsToUint(1.0));
+			continue;
+		}
 		uint rng = hash(tile_index * 0x9E3779B9u ^ hash(params.frame * SLABS * STRATA * SETS + e));
 		float weight_sum = 0.0;
 		float picked_weight = 0.0;
 		uint picked = EMPTY_SLOT;
 		const bool area_stratum = stratum >= lamp_strata;
-		const uint first = area_stratum ? lamps + (stratum - lamp_strata) : stratum;
+		// The sampled lamp strata are the ones after the fixed entries.
+		const uint first = area_stratum ? lamps + (stratum - lamp_strata) : stratum - nfixed;
 		const uint end = area_stratum ? total : lamps;
-		const uint step = area_stratum ? area_strata : lamp_strata;
+		const uint step = area_stratum ? area_strata : lamp_strata - nfixed;
 		for (uint i = first; i < end; i += step) {
+			if (!area_stratum && i < MAX_SCORED) {
+				bool is_fixed = false;
+				for (uint f = 0u; f < nfixed; f++) {
+					is_fixed = is_fixed || fixed_lamp[slab * FIXED + f] == i;
+				}
+				if (is_fixed) {
+					continue;
+				}
+			}
 			float w;
 			uint encoded;
 			if (i < params.omni_count) {

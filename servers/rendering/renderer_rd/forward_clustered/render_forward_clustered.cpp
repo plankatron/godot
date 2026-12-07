@@ -2991,7 +2991,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// Area lights join the pool only for the full-res path (the half-res shade pass has no area-light
 		// shading; there the opaque pass keeps their cluster loop).
 		const uint32_t ml_area_count = many_lights_half_res ? 0u : ml_light_storage->get_area_light_count();
-		many_lights->build_candidates(rb->get_depth_texture(0), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_omni_light_count(), ml_light_storage->get_spot_light_buffer(), ml_light_storage->get_spot_light_count(), ml_light_storage->get_area_light_buffer(), ml_area_count, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, rb_data->many_lights_candidates);
+		many_lights->build_candidates(rb->get_depth_texture(0), ml_size, ml_light_storage->get_omni_light_buffer(), ml_light_storage->get_omni_light_count(), ml_light_storage->get_spot_light_buffer(), ml_light_storage->get_spot_light_count(), ml_light_storage->get_area_light_buffer(), ml_area_count, p_render_data->scene_data->cam_projection, p_render_data->scene_data->frame_number, rb_data->many_lights_candidates, uint32_t(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lights_fixed_lamps")));
 		many_lights_active = true;
 
 		if (many_lights_half_res) {
@@ -6049,6 +6049,9 @@ RenderForwardClustered::RenderForwardClustered() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_samples", PROPERTY_HINT_RANGE, "1,16,1"), 4);
 	// M2 temporal accumulation: at most this many frames are averaged (1 = no accumulation).
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_history_frames", PROPERTY_HINT_RANGE, "1,64,1"), 16);
+	// hyper-games #261 (12-06, tile popping): the N strongest lamps of each tile slab are candidates in
+	// every set with p = 1 instead of being sampled (effects/many_lights_candidates.glsl, FIXED LAMPS).
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_fixed_lamps", PROPERTY_HINT_RANGE, "0,8,1"), 8);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/stochastic_lights_history_clamp", PROPERTY_HINT_RANGE, "0,8,0.05"), 1.5);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_dynamic_history_frames", PROPERTY_HINT_RANGE, "1,64,1"), 4);
 	// #261 step 2b: half-res texels holding fewer frames than this (new surfaces, moving objects)
