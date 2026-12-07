@@ -201,7 +201,7 @@ void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_
 	push_constant.spot_count = p_spot_count;
 	push_constant.frame = p_frame;
 	push_constant.area_count = p_area_count;
-	push_constant.fixed_lamps = MIN(p_fixed_lamps, 8u);
+	push_constant.fixed_lamps = MIN(p_fixed_lamps, 15u);
 
 	RD::get_singleton()->draw_command_begin_label("Many Lights Candidates");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();

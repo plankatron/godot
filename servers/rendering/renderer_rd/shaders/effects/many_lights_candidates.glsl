@@ -106,7 +106,7 @@ shared vec3 slab_aabb_max[SLABS];
 // with 1 / p = 1. The other strata sample the remaining lamps as before (weights at the AABB,
 // unchanged). Deterministic in a still frame, and still unbiased: each lamp is either always a
 // candidate (p = 1) or sampled with its own 1 / p, never both.
-#define FIXED 8u
+#define FIXED 15u // at most STRATA - 1: one stratum always samples the rest
 #define MAX_SCORED 512u // lamps beyond this are only ever sampled
 shared vec4 score_point[256]; // view position, w = slab (or -1: no surface)
 shared float lamp_score[SLABS * MAX_SCORED];
@@ -368,7 +368,9 @@ void main() {
 			fixed_lamp[local * FIXED + f] = best[f];
 			n += best[f] != EMPTY_SLOT ? 1u : 0u;
 		}
-		fixed_count[local] = min(n, params.fixed_lamps);
+		// Keep at least one sampled lamp stratum for the lamps not fixed (unbiased).
+		const uint lamp_strata_here = STRATA - (params.area_count > 0u ? AREA_STRATA : 0u);
+		fixed_count[local] = min(min(n, params.fixed_lamps), lamp_strata_here - 1u);
 	}
 	barrier();
 
