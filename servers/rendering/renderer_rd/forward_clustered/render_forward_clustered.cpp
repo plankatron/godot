@@ -6051,7 +6051,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_history_frames", PROPERTY_HINT_RANGE, "1,64,1"), 16);
 	// hyper-games #261 (12-06, tile popping): the N strongest lamps of each tile slab are candidates in
 	// every set with p = 1 instead of being sampled (effects/many_lights_candidates.glsl, FIXED LAMPS).
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_fixed_lamps", PROPERTY_HINT_RANGE, "0,8,1"), 8);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_fixed_lamps", PROPERTY_HINT_RANGE, "0,15,1"), 15);
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/stochastic_lights_history_clamp", PROPERTY_HINT_RANGE, "0,8,0.05"), 1.5);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/stochastic_lights_dynamic_history_frames", PROPERTY_HINT_RANGE, "1,64,1"), 4);
 	// #261 step 2b: half-res texels holding fewer frames than this (new surfaces, moving objects)

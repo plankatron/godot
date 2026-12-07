@@ -62,7 +62,7 @@ private:
 		uint32_t spot_count;
 		uint32_t frame;
 		uint32_t area_count;
-		uint32_t fixed_lamps; // strongest lamps per slab that are never sampled (0 = off, max 8)
+		uint32_t fixed_lamps; // strongest lamps per slab that are never sampled (0 = off, max 15)
 		uint32_t pad[3];
 	};
 	static_assert(sizeof(PushConstant) == 112);
