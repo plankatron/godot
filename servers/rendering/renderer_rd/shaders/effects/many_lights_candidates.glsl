@@ -113,6 +113,16 @@ shared float lamp_score[SLABS * MAX_SCORED];
 shared uint fixed_lamp[SLABS * FIXED];
 shared uint fixed_count[SLABS];
 
+// PER-SLAB LAMP LIST (#261 step 2, scaling past MAX_SCORED lamps): scoring and sampling walked
+// EVERY lamp of the scene for every tile (scoring = lamps x 256 points), and only the first
+// MAX_SCORED global indices could ever be fixed. Now each slab first lists the lamps with
+// light_weight > 0 (their range reaches the slab AABB); every later step walks that list, so
+// the cost follows the lamps that reach the tile, not the scene, and the MAX_SCORED cap is per
+// slab. Exact: a lamp left out has weight 0 in the sampler and 0 score at every point (the
+// points lie inside the AABB). A slab whose list overflows falls back to the global walk.
+shared uint slab_list[SLABS * MAX_SCORED];
+shared uint slab_count[SLABS];
+
 uint hash(uint x) {
 	x ^= x >> 16;
 	x *= 0x7feb352dU;
@@ -181,6 +191,19 @@ float area_light_weight(LightData light, uint slab) {
 	return luminance * falloff(dc, light.inv_radius, light.attenuation) * min(dc * dc, A * (1.0 / 3.14159265359));
 }
 
+// The slab's lamps: its list, or (list overflowed) every lamp by global index.
+uint slab_lamp_count(uint slab, uint lamps) {
+	return slab_count[slab] <= MAX_SCORED ? slab_count[slab] : lamps;
+}
+
+uint slab_lamp(uint slab, uint j) {
+	return slab_count[slab] <= MAX_SCORED ? slab_list[slab * MAX_SCORED + j] : j;
+}
+
+LightData lamp_data(uint i) {
+	return i < params.omni_count ? omni_lights.data[i] : spot_lights.data[i - params.omni_count];
+}
+
 void main() {
 	const ivec2 tile = ivec2(gl_WorkGroupID.xy);
 	const uint local = gl_LocalInvocationIndex;
@@ -193,6 +216,7 @@ void main() {
 	if (local < SLABS) {
 		slab_depth_min[local] = floatBitsToUint(1.0);
 		slab_depth_max[local] = 0u;
+		slab_count[local] = 0u;
 	}
 	barrier();
 
@@ -314,30 +338,42 @@ void main() {
 	}
 	barrier();
 
-	// 1d. Each thread scores lamps local, local + 256 at every point of each slab.
-	for (uint i = local; i < min(lamps, MAX_SCORED); i += 256u) {
-		LightData light = i < params.omni_count ? omni_lights.data[i] : spot_lights.data[i - params.omni_count];
+	// 1c'. The per-slab lamp lists (order is arbitrary: strata are random draws anyway).
+	for (uint i = local; i < lamps; i += 256u) {
+		LightData light = lamp_data(i);
+		for (uint slab = 0u; slab < SLABS; slab++) {
+			if (light_weight(light, slab) > 0.0) {
+				uint at = atomicAdd(slab_count[slab], 1u);
+				if (at < MAX_SCORED) {
+					slab_list[slab * MAX_SCORED + at] = i;
+				}
+			}
+		}
+	}
+	barrier();
+
+	// 1d. Score the first MAX_SCORED lamps of each slab at that slab's points.
+	for (uint e = local; e < SLABS * MAX_SCORED; e += 256u) {
+		const uint slab = e / MAX_SCORED;
+		const uint j = e % MAX_SCORED;
+		if (j >= slab_lamp_count(slab, lamps)) {
+			continue;
+		}
+		LightData light = lamp_data(slab_lamp(slab, j));
 		float luminance = abs(dot(light.color, vec3(0.2126, 0.7152, 0.0722)));
-		float s0 = 0.0;
-		float s1 = 0.0;
+		float sc = 0.0;
 		for (uint k = 0u; k < 256u; k++) {
 			vec4 sp = score_point[k];
-			if (sp.w < 0.0) {
+			if (sp.w < 0.0 || uint(sp.w) != slab) {
 				continue;
 			}
 			float d = length(light.position - sp.xyz);
 			if (d * light.inv_radius >= 1.0) {
 				continue;
 			}
-			float c = falloff(d, light.inv_radius, light.attenuation);
-			if (sp.w > 0.5) {
-				s1 += c;
-			} else {
-				s0 += c;
-			}
+			sc += falloff(d, light.inv_radius, light.attenuation);
 		}
-		lamp_score[i] = luminance * s0;
-		lamp_score[MAX_SCORED + i] = luminance * s1;
+		lamp_score[e] = luminance * sc;
 	}
 	barrier();
 
@@ -349,8 +385,8 @@ void main() {
 			best_score[f] = 0.0;
 			best[f] = EMPTY_SLOT;
 		}
-		for (uint i = 0u; i < min(lamps, MAX_SCORED); i++) {
-			float s = lamp_score[local * MAX_SCORED + i];
+		for (uint j = 0u; j < min(slab_lamp_count(local, lamps), MAX_SCORED); j++) {
+			float s = lamp_score[local * MAX_SCORED + j];
 			if (s <= best_score[FIXED - 1u]) {
 				continue;
 			}
@@ -361,7 +397,7 @@ void main() {
 				f--;
 			}
 			best_score[f] = s;
-			best[f] = i;
+			best[f] = slab_lamp(local, j);
 		}
 		uint n = 0u;
 		for (uint f = 0u; f < FIXED; f++) {
@@ -400,11 +436,13 @@ void main() {
 		uint picked = EMPTY_SLOT;
 		const bool area_stratum = stratum >= lamp_strata;
 		// The sampled lamp strata are the ones after the fixed entries.
+		// Lamp strata walk the slab's list (j); area strata walk the area lights (global).
 		const uint first = area_stratum ? lamps + (stratum - lamp_strata) : stratum - nfixed;
-		const uint end = area_stratum ? total : lamps;
+		const uint end = area_stratum ? total : slab_lamp_count(slab, lamps);
 		const uint step = area_stratum ? area_strata : lamp_strata - nfixed;
-		for (uint i = first; i < end; i += step) {
-			if (!area_stratum && i < MAX_SCORED) {
+		for (uint j = first; j < end; j += step) {
+			const uint i = area_stratum ? j : slab_lamp(slab, j);
+			if (!area_stratum && j < MAX_SCORED) {
 				bool is_fixed = false;
 				for (uint f = 0u; f < nfixed; f++) {
 					is_fixed = is_fixed || fixed_lamp[slab * FIXED + f] == i;
