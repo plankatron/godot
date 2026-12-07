@@ -165,7 +165,7 @@ uint32_t ManyLights::buffer_size(const Size2i &p_screen_size) {
 	return uint32_t(tiles.width * tiles.height) * (1 + SLABS * SETS * STRATA) * ENTRY_SIZE;
 }
 
-void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, RID p_area_lights, uint32_t p_area_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates) {
+void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_lights, uint32_t p_omni_count, RID p_spot_lights, uint32_t p_spot_count, RID p_area_lights, uint32_t p_area_count, const Projection &p_projection, uint32_t p_frame, RID p_candidates, uint32_t p_fixed_lamps) {
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
@@ -201,6 +201,7 @@ void ManyLights::build_candidates(RID p_depth, Size2i p_screen_size, RID p_omni_
 	push_constant.spot_count = p_spot_count;
 	push_constant.frame = p_frame;
 	push_constant.area_count = p_area_count;
+	push_constant.fixed_lamps = MIN(p_fixed_lamps, 8u);
 
 	RD::get_singleton()->draw_command_begin_label("Many Lights Candidates");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
