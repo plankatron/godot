@@ -188,7 +188,6 @@ class EditorHelp : public VBoxContainer {
 	inline static int doc_generation_count = 0;
 	inline static String doc_version_hash;
 	inline static Thread worker_thread;
-	inline static Thread loader_thread; // Only load scripts here to avoid deadlocking with main thread.
 
 	inline static SafeFlag _script_docs_loaded = SafeFlag(false);
 	inline static LocalVector<DocData::ClassDoc> _docs_to_add;
@@ -201,9 +200,18 @@ class EditorHelp : public VBoxContainer {
 	static void _gen_extensions_docs();
 	static void _process_postponed_docs();
 	static void _load_script_doc_cache_thread(void *p_udata);
-	static void _regen_script_doc_thread(void *p_udata);
-	static void _finish_regen_script_doc_thread(void *p_udata);
-	static void _reload_scripts_documentation(EditorFileSystemDirectory *p_dir);
+	// Script documentation is regenerated on the MAIN thread, a time slice per frame. It used to
+	// force-load every project script on a second thread, which raced the main thread's own GDScript
+	// analysis (both advance the same shared GDScriptParserRef without a lock) and corrupted the heap.
+	inline static Vector<String> _regen_script_paths;
+	inline static int _regen_script_index = 0;
+	inline static uint64_t _regen_generation = 0;
+	inline static uint64_t _regen_start_usec = 0;
+	inline static uint64_t _regen_longest_slice_usec = 0;
+	inline static int _regen_class_count = 0;
+	static void _collect_script_paths(EditorFileSystemDirectory *p_dir, Vector<String> &r_paths);
+	static void _schedule_regen_script_doc_step(uint64_t p_generation);
+	static void _regen_script_doc_step(uint64_t p_generation);
 	static void _delete_script_doc_cache();
 	static void _compute_doc_version_hash();
 

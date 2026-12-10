@@ -61,6 +61,7 @@
 #include "editor/themes/editor_scale.h"
 #include "editor/themes/editor_theme_manager.h"
 #include "scene/gui/line_edit.h"
+#include "scene/main/scene_tree.h"
 #include "servers/display/display_server.h"
 
 #include "modules/modules_enabled.gen.h" // For gdscript, mono.
@@ -3248,26 +3249,11 @@ void EditorHelp::regenerate_script_doc_cache() {
 		return;
 	}
 
+	// The doc threads read and write the lists below and DocData: none may run while we reset them.
 	_wait_for_thread(worker_thread);
-	_wait_for_thread(loader_thread);
-	loader_thread.start(_regen_script_doc_thread, EditorFileSystem::get_singleton()->get_filesystem());
-}
 
-// Runs on worker_thread since it writes to DocData.
-void EditorHelp::_finish_regen_script_doc_thread(void *p_udata) {
-	loader_thread.wait_to_finish();
-	_process_postponed_docs();
-	_script_docs_loaded.set();
-
-	OS::get_singleton()->benchmark_end_measure("EditorHelp", "Generate Script Documentation");
-}
-
-// Runs on loader_thread since _reload_scripts_documentation calls ResourceLoader::load().
-// Avoids deadlocks of worker_thread needing main thread for load task dispatching, but main thread waiting on worker_thread.
-void EditorHelp::_regen_script_doc_thread(void *p_udata) {
 	OS::get_singleton()->benchmark_begin_measure("EditorHelp", "Generate Script Documentation");
 
-	EditorFileSystemDirectory *dir = static_cast<EditorFileSystemDirectory *>(p_udata);
 	_script_docs_loaded.set_to(false);
 
 	// Ignore changes from filesystem scan since script docs will be now.
@@ -3275,29 +3261,79 @@ void EditorHelp::_regen_script_doc_thread(void *p_udata) {
 	_docs_to_remove.clear();
 	_docs_to_remove_by_path.clear();
 
-	_reload_scripts_documentation(dir);
-
-	// All ResourceLoader::load() calls are done, so we can no longer deadlock with main thread.
-	// Switch to back to worker_thread from loader_thread to resynchronize access to DocData.
-	worker_thread.start(_finish_regen_script_doc_thread, nullptr);
+	// Everything below runs on the main thread. Loading every script on a second thread raced the
+	// main thread's own GDScript analysis of the same scripts (shared GDScriptParserRefs are advanced
+	// without a lock), which corrupted the heap. A new call supersedes a run still in progress.
+	_regen_generation++;
+	_regen_script_paths.clear();
+	_regen_script_index = 0;
+	_regen_start_usec = OS::get_singleton()->get_ticks_usec();
+	_regen_longest_slice_usec = 0;
+	_regen_class_count = 0;
+	_collect_script_paths(EditorFileSystem::get_singleton()->get_filesystem(), _regen_script_paths);
+	_schedule_regen_script_doc_step(_regen_generation);
 }
 
-void EditorHelp::_reload_scripts_documentation(EditorFileSystemDirectory *p_dir) {
-	// Recursively force compile all scripts, which should generate their documentation.
-	for (int i = 0; i < p_dir->get_subdir_count(); i++) {
-		_reload_scripts_documentation(p_dir->get_subdir(i));
+void EditorHelp::_collect_script_paths(EditorFileSystemDirectory *p_dir, Vector<String> &r_paths) {
+	if (p_dir == nullptr) {
+		return;
 	}
-
+	for (int i = 0; i < p_dir->get_subdir_count(); i++) {
+		_collect_script_paths(p_dir->get_subdir(i), r_paths);
+	}
 	for (int i = 0; i < p_dir->get_file_count(); i++) {
 		if (ClassDB::is_parent_class(p_dir->get_file_type(i), SNAME("Script"))) {
-			Ref<Script> scr = ResourceLoader::load(p_dir->get_file_path(i));
-			if (scr.is_valid()) {
-				for (const DocData::ClassDoc &cd : scr->get_documentation()) {
-					_docs_to_add.push_back(cd);
-				}
-			}
+			r_paths.push_back(p_dir->get_file_path(i));
 		}
 	}
+}
+
+void EditorHelp::_schedule_regen_script_doc_step(uint64_t p_generation) {
+	SceneTree *tree = SceneTree::get_singleton();
+	if (tree == nullptr) {
+		// No main loop to slice across frames: do it all now.
+		_regen_script_doc_step(p_generation);
+		return;
+	}
+	tree->connect(SNAME("process_frame"), callable_mp_static(&EditorHelp::_regen_script_doc_step).bind(p_generation), CONNECT_ONE_SHOT);
+}
+
+// Main thread. Loads scripts (forcing their documentation to compile) for up to a time slice per
+// frame, then merges the collected docs into DocData.
+void EditorHelp::_regen_script_doc_step(uint64_t p_generation) {
+	if (p_generation != _regen_generation) {
+		return; // Superseded by a newer regeneration.
+	}
+
+	const uint64_t slice_budget_usec = 8000;
+	const uint64_t slice_start = OS::get_singleton()->get_ticks_usec();
+	while (_regen_script_index < _regen_script_paths.size()) {
+		Ref<Script> scr = ResourceLoader::load(_regen_script_paths[_regen_script_index++]);
+		if (scr.is_valid()) {
+			for (const DocData::ClassDoc &cd : scr->get_documentation()) {
+				_docs_to_add.push_back(cd);
+				_regen_class_count++;
+			}
+		}
+		const uint64_t elapsed = OS::get_singleton()->get_ticks_usec() - slice_start;
+		_regen_longest_slice_usec = MAX(_regen_longest_slice_usec, elapsed);
+		if (elapsed >= slice_budget_usec && _regen_script_index < _regen_script_paths.size()) {
+			_schedule_regen_script_doc_step(p_generation);
+			return;
+		}
+	}
+
+	// DocData is also written by the doc generation/loading threads: make sure none is running.
+	_wait_for_thread(worker_thread);
+	_process_postponed_docs();
+	_script_docs_loaded.set();
+
+	print_verbose(vformat("Script documentation regenerated on the main thread: %d scripts, %d classes, %d ms total, longest frame slice %d ms.",
+			_regen_script_paths.size(), _regen_class_count,
+			(OS::get_singleton()->get_ticks_usec() - _regen_start_usec) / 1000, _regen_longest_slice_usec / 1000));
+	_regen_script_paths.clear();
+
+	OS::get_singleton()->benchmark_end_measure("EditorHelp", "Generate Script Documentation");
 }
 
 void EditorHelp::_delete_script_doc_cache() {
